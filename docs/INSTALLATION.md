@@ -10,12 +10,12 @@
 
 ## 安装指定版本
 
-在 GitHub 项目的 **Releases** 页面下载 `china-days-countdown-0.1.0-source.zip` 和 `SHA256SUMS`，将它们放在同一个目录。可先验证下载完整性：
+在 [v0.2.0 发布页](https://github.com/slzjw26/china-days-countdown/releases/tag/v0.2.0) 下载 `china-days-countdown-0.2.0-source.zip` 和 `SHA256SUMS`，将它们放在同一个目录。先校验文件，看到 `OK` 后再解压安装。
 
 ```bash
 shasum -a 256 -c SHA256SUMS
-unzip china-days-countdown-0.1.0-source.zip
-cd china-days-countdown-0.1.0
+unzip china-days-countdown-0.2.0-source.zip
+cd china-days-countdown-0.2.0
 npm ci
 npm run dev
 ```
@@ -24,9 +24,11 @@ npm run dev
 
 `npm run dev` 负责本地导入和监视源码。安装后可按 Ctrl+C 停止监视；使用扩展时需要 Raycast 运行。重新修改或升级源码后，应再次执行导入命令。`dist/` 仅是构建输出，不是源码导入目录。
 
-若通过 Git 克隆项目，可在项目目录运行 `git switch --detach v0.1.0` 后执行 `npm ci` 和 `npm run dev`，以安装与 Release 一致的版本。
+若通过 Git 克隆项目，可在项目目录运行 `git switch --detach v0.2.0` 后执行 `npm ci` 和 `npm run dev`，以安装与 Release 一致的版本。
 
 ## 升级与回退
+
+从 v0.1.0 升级时，原有事项和设置可以直接使用。**回退到 v0.1.0 后，旧版不会扣除个人排除日期，用旧版编辑并保存事项还会清除该事项的排除日期和原因。**
 
 1. 先阅读目标版本的 Release notes，确认有无数据或安装方式变化。
 2. 停止旧的 `npm run dev` 进程，保留原项目目录作为源码回退副本。
