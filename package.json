@@ -1,7 +1,7 @@
 {
   "$schema": "https://www.raycast.com/schemas/extension.json",
   "name": "china-days-countdown",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "title": "China Days Countdown",
   "description": "Count calendar days or Chinese working days until your events, with holiday and make-up workday support.",
   "icon": "icon.png",

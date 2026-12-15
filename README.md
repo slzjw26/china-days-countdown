@@ -4,7 +4,7 @@
 
 [下载版本](https://github.com/slzjw26/china-days-countdown/releases) · [安装与升级](docs/INSTALLATION.md) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/slzjw26/china-days-countdown/issues)
 
-首版为 **v0.1.0**，通过源码导入使用，尚未发布到 Raycast Store。
+**[v0.2.0](https://github.com/slzjw26/china-days-countdown/releases/tag/v0.2.0)** 支持扣除个人请假日，并在本地保留年度假期公告。通过源码导入使用，尚未发布到 Raycast Store。
 
 ```text
 准备向媳妇求婚    2026-09-25    9 工作日
@@ -14,14 +14,14 @@
 
 ## 安装（源码导入，无需 Raycast Pro）
 
-要求 macOS、已安装并登录的 Raycast、**Node.js 22.22.2 或更新的 Node 22 LTS**、npm。本项目在 Raycast 1.104.29 环境构建；较旧客户端建议先更新。
+要求 macOS、已安装并登录的 Raycast、**Node.js 22.22.2 或更新的 Node 22 LTS**、npm。本版已在 Raycast 1.104.39 上验证。
 
-1. 从 [Releases](https://github.com/slzjw26/china-days-countdown/releases) 下载源码 ZIP 并解压，在包含 `package.json` 的目录打开终端。也可克隆并选择首版标签：
+1. 从 [Releases](https://github.com/slzjw26/china-days-countdown/releases) 下载 `china-days-countdown-0.2.0-source.zip` 并解压，在包含 `package.json` 的目录打开终端。也可以用 Git 获取同一版本。
 
    ```bash
    git clone https://github.com/slzjw26/china-days-countdown.git
    cd china-days-countdown
-   git switch --detach v0.1.0
+   git switch --detach v0.2.0
    ```
 
 2. 安装依赖并启动开发导入：
@@ -156,7 +156,7 @@ npm run build             # 三个 Raycast 命令，输出 dist/
 npm run lint:raycast      # 包括联网核查 Store author 的发布元数据校验
 npm run dev               # 导入 Raycast 并监视源码
 npm run check             # 依次执行测试、lint 与构建（与 CI 一致）
-npm run release:check -- v0.1.0 # 核对版本和 CHANGELOG
+npm run release:check -- v0.2.0 # 核对版本和 CHANGELOG
 node scripts/generate-icon.mjs  # 可选：重新生成已有图标
 ```
 
@@ -181,7 +181,8 @@ src/
     calendar.ts           月格与每日说明
     selection.ts          菜单选中状态
     presentation.ts       详情状态文案
-    holidays.ts           假期下载、校验、缓存与状态
+    download.ts           读取代理设置并下载年度假期文件
+    holidays.ts           假期校验、年度留档与刷新状态
     model.ts              事件校验、排序、菜单选择
     repository.ts         按事件持久化
     snapshot.ts           列表和菜单共用的展示结果
