@@ -1,4 +1,4 @@
-import { formatDay, interval, parseDay } from "./dates";
+import { formatDay, interval, isWorkday, parseDay } from "./dates";
 import type { Calendar } from "./holidays";
 import type { CountdownEvent } from "./model";
 
@@ -40,11 +40,17 @@ export interface DayDescription {
   kind: "holiday" | "makeup" | "weekend" | "weekday";
   uncertain: boolean;
   inRange: boolean;
+  rangeStart: boolean;
+  rangeEnd: boolean;
   counted: boolean;
   label: string;
   participation?: string;
   estimatedCount: boolean;
   description: string;
+  personalExcluded: boolean;
+  exclusionActive: boolean;
+  exclusionStatus?: string;
+  holidayName?: string;
 }
 
 /** Explain the same override-first rule used by the counter, including excluded endpoints. */
@@ -58,38 +64,66 @@ export function describeDay(date: string, calendar: Calendar, today: string, eve
   const uncertain = calendarYears(date.slice(0, 7)).some(
     (year) => !calendar.bulletins[year] || calendar.bulletins[year].state === "missing",
   );
-  const working = off === false || (off === undefined && !weekend);
+  const working = isWorkday(date, calendar.days);
   const [first, last] = event ? interval(today, event.targetDate, event) : [1, 0];
   const inRange = Boolean(event && ordinal >= first && ordinal <= last);
-  const counted = inRange && (event?.mode === "calendar" || working);
+  const exclusion = event?.excludedDates?.find((entry) => entry.date === date);
+  const personalExcluded = Boolean(exclusion);
+  const exclusionActive = personalExcluded && event?.mode === "workday" && inRange && working;
+  const exclusionStatus = !exclusion
+    ? undefined
+    : event?.mode !== "workday"
+      ? "自然日模式，不生效"
+      : !inRange
+        ? "区间外，不生效"
+        : !working
+          ? "本来就是休息日，不重复扣减"
+          : "个人排除";
+  const counted = inRange && (event?.mode === "calendar" || (working && !personalExcluded));
   const estimatedCount = uncertain && event?.mode === "workday";
   const participation = !event
     ? undefined
-    : inRange
-      ? counted
-        ? "✓ 计入"
-        : "− 不计"
-      : date === today && !event.includeToday
-        ? "今天不计"
-        : date === event.targetDate && !event.includeTarget
-          ? "目标日不计"
-          : "区间外";
+    : exclusionActive
+      ? "− 个人排除"
+      : inRange
+        ? counted
+          ? "✓ 计入"
+          : "− 不计"
+        : date === today && !event.includeToday
+          ? "今天不计"
+          : date === event.targetDate && !event.includeTarget
+            ? "目标日不计"
+            : "区间外";
   const label = kind === "holiday" ? "休" : kind === "makeup" ? "班" : kind === "weekend" ? "周末" : "工作日";
   const reason = detail ? `${detail.name} · ${off ? "放假" : "调休补班"}` : weekend ? "普通周末" : "周一至周五规则";
-  const rangeReason = !event ? "" : !inRange ? " · 不在计数区间" : counted ? " · 计入" : " · 休息日，不计入";
+  const rangeReason = !event
+    ? ""
+    : !inRange
+      ? " · 不在计数区间"
+      : counted
+        ? " · 计入"
+        : exclusionActive
+          ? " · 不计入"
+          : " · 休息日，不计入";
   return {
     kind,
+    personalExcluded,
+    exclusionActive,
+    exclusionStatus,
+    holidayName: detail?.name,
     uncertain,
     inRange,
+    rangeStart: inRange && ordinal === first,
+    rangeEnd: inRange && ordinal === last,
     counted,
     participation,
     estimatedCount,
     label,
-    description: `${date} · ${weekNames[week]} · ${reason}${uncertain ? " · 假期信息未确认（按已知数据估算）" : ""}${rangeReason}`,
+    description: `${date} · ${weekNames[week]} · ${reason}${uncertain ? " · 假期信息未确认（按已知数据估算）" : ""}${rangeReason}${exclusion ? ` · 个人排除${exclusion.reason ? `：${exclusion.reason}` : ""}（${exclusionStatus}）` : ""}`,
   };
 }
 
-/** Rest/work colors and participation backgrounds represent independent meanings. */
+/** Background encodes day type; the status badge independently explains participation. */
 export function dayAppearance(date: string, day: DayDescription, month: string) {
   return {
     color: day.uncertain
@@ -99,29 +133,102 @@ export function dayAppearance(date: string, day: DayDescription, month: string) 
         : day.kind === "makeup"
           ? "#167849"
           : "#334155",
-    background: day.inRange ? (day.estimatedCount ? "#fff1d6" : day.counted ? "#d8efe3" : "#fbe4e7") : "#f1f5f9",
+    background: day.personalExcluded
+      ? "#ede2fa"
+      : day.uncertain
+        ? "#fff1d6"
+        : day.kind === "holiday" || day.kind === "weekend"
+          ? "#fbe0e5"
+          : day.kind === "makeup"
+            ? "#d8efe3"
+            : "#f1f5f9",
+    statusColor: day.personalExcluded ? "#7040a0" : day.counted ? "#17633c" : "#64748b",
     status: day.participation
-      ? day.estimatedCount && day.inRange
+      ? day.estimatedCount && day.inRange && !day.personalExcluded
         ? `≈ ${day.counted ? "计入" : "不计"}`
         : day.participation
       : day.uncertain
         ? "假期未确认"
         : "",
     adjacent: !date.startsWith(month),
+    opacity: day.inRange ? 1 : day.participation !== undefined ? 0.45 : !date.startsWith(month) ? 0.55 : 1,
   };
 }
 
-/** Compact SVG contains only fixed labels and numeric dates, never external titles. */
+function escapeSvg(value: string): string {
+  return value.replace(
+    /[&<>"']/g,
+    (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[character]!,
+  );
+}
+
+/** Fixed status labels and escaped holiday names keep SVG content safe. */
 export function dayImage(
   date: string,
   day: DayDescription,
   today: string,
   target?: string,
   month = date.slice(0, 7),
+  dark = false,
 ): string {
-  const { color, background, status, adjacent } = dayAppearance(date, day, month);
-  const marker = [date === today ? "今天" : "", date === target ? "目标" : ""].filter(Boolean).join("·");
+  const { color, background, status, statusColor, adjacent, opacity } = dayAppearance(date, day, month);
+  const isToday = date === today;
   const week = weekNames[new Date(`${date}T00:00:00Z`).getUTCDay()];
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90" viewBox="0 0 160 90"><rect x="3" y="3" width="154" height="84" rx="9" fill="${background}" stroke="${date === target ? "#2563eb" : date === today ? "#16a085" : "#dbe2ea"}" stroke-width="${date === target || date === today ? 3 : 1}"/><g opacity="${adjacent ? 0.55 : 1}" font-family="sans-serif"><text x="14" y="21" fill="#475569" font-size="11">${adjacent ? `${Number(date.slice(5, 7))}月 ` : ""}${marker}</text><text x="144" y="21" text-anchor="end" fill="#475569" font-size="11">${week}</text><text x="14" y="53" fill="${color}" font-size="29" font-weight="600">${Number(date.slice(8))}</text><text x="144" y="50" text-anchor="end" fill="${color}" font-size="14">${day.uncertain ? "? " : ""}${day.label}</text><text x="80" y="75" text-anchor="middle" fill="#334155" font-size="13" font-weight="600">${status}</text></g></svg>`;
-  return `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
+  const caption = day.personalExcluded ? (day.exclusionActive ? "− 个人排除" : "排除 · 未生效") : status;
+  // Reserve room for today's tag and the weekday; keep the full holiday name in the tooltip.
+  const labelX = isToday ? 46 : 14;
+  const label = `${adjacent ? `${Number(date.slice(5, 7))}月 ` : ""}${day.holidayName ?? ""}`;
+  let labelWidth = 0;
+  let visibleLabel = "";
+  for (const character of label) {
+    labelWidth += character.codePointAt(0)! <= 127 ? 5.5 : 10;
+    if (labelWidth > 116 - labelX) {
+      visibleLabel = `${[...visibleLabel].slice(0, -1).join("")}…`;
+      break;
+    }
+    visibleLabel += character;
+  }
+  // Range edges express date boundaries, independently of workday participation and target markers.
+  const rangePath = day.inRange
+    ? `${day.rangeStart ? "M4 77 V13 Q4 4 13 4" : "M13 4"} H147${day.rangeEnd ? " Q156 4 156 13 V77" : ""}`
+    : "";
+  // Dim out-of-range dates; today and target remain readable even when excluded from the interval.
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90" viewBox="0 0 160 90">
+<g opacity="${opacity}" font-family="sans-serif">
+<rect x="3" y="3" width="154" height="84" rx="9" fill="${background}" stroke="#dbe2ea" stroke-width="1"/>
+${rangePath ? `<path d="${rangePath}" fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round"/>` : ""}
+<text x="${labelX}" y="21" fill="#475569" font-size="10">${escapeSvg(visibleLabel)}</text>
+<text x="144" y="21" text-anchor="end" fill="#475569" font-size="11">${week}</text>
+<text x="14" y="53" fill="${color}" font-size="29" font-weight="600">${Number(date.slice(8))}</text>
+<text x="144" y="50" text-anchor="end" fill="${color}" font-size="14">${day.uncertain ? "? " : ""}${day.label}</text>
+<rect x="27" y="60" width="106" height="21" rx="5" fill="#ffffff" opacity="${caption ? 0.8 : 0}"/>
+<text x="80" y="75" text-anchor="middle" fill="${statusColor}" font-size="12" font-weight="600">${caption}</text>
+</g>
+${isToday ? '<rect x="10" y="11" width="32" height="14" rx="3" fill="#d9f3e9"/><text x="26" y="21.5" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="600" fill="#176f55">今天</text>' : ""}
+${date === target ? '<g transform="translate(66 32)" stroke="#aa6b0d" stroke-width="1.8" stroke-linejoin="round"><title>目标日期</title><path d="M1 22 V1"/><path d="M2 2 H17 L13 8 L17 14 H2 Z" fill="#c78622"/></g>' : ""}
+</svg>`;
+  const darkColors: Record<string, string> = {
+    "#ede2fa": "#3d2c53",
+    "#fff1d6": "#453b23",
+    "#fbe0e5": "#4a2931",
+    "#d8efe3": "#243e32",
+    "#f1f5f9": "#29313c",
+    "#976400": "#f1c36b",
+    "#ba3042": "#ff9da9",
+    "#167849": "#83dbaf",
+    "#334155": "#e2e8f0",
+    "#475569": "#bac6d5",
+    "#7040a0": "#d7b4ff",
+    "#17633c": "#83dbaf",
+    "#64748b": "#bac6d5",
+    "#ffffff": "#17202c",
+    "#dbe2ea": "#516071",
+    "#2563eb": "#78a6ff",
+    "#d9f3e9": "#24473e",
+    "#176f55": "#91e5c8",
+    "#aa6b0d": "#f2c27a",
+    "#c78622": "#f2c27a",
+  };
+  const themed = dark ? svg.replace(/#[0-9a-f]{6}/g, (color) => darkColors[color] ?? color) : svg;
+  return `data:image/svg+xml;base64,${Buffer.from(themed).toString("base64")}`;
 }

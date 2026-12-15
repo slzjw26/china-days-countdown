@@ -1,4 +1,5 @@
 import { parseDay } from "./dates";
+import { downloadHolidayText } from "./download";
 import type { Store } from "./repository";
 
 export interface HolidayData {
@@ -58,7 +59,7 @@ export function parseHolidayData(value: unknown, expectedYear: number): HolidayD
 const published = (data: HolidayData) => data.papers.length > 0 && data.days.length > 0;
 
 /** Only public annual JSON is requested; no event names or dates are transmitted. */
-export async function fetchHolidayYear(year: number): Promise<HolidayData> {
+export async function fetchHolidayYear(year: number, download = downloadHolidayText): Promise<HolidayData> {
   const urls = [
     `https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/${year}.json`,
     `https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/${year}.json`,
@@ -66,9 +67,7 @@ export async function fetchHolidayYear(year: number): Promise<HolidayData> {
   let lastError: unknown;
   for (const url of urls) {
     try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(4000) });
-      if (!response.ok) throw new Error(`假期下载 HTTP ${response.status}`);
-      const body = await response.text();
+      const body = await download(url);
       if (body.length > 1_000_000) throw new Error("假期响应过大");
       return parseHolidayData(JSON.parse(body), year);
     } catch (error) {
@@ -78,12 +77,102 @@ export async function fetchHolidayYear(year: number): Promise<HolidayData> {
   throw new Error(`${year} 年假期下载失败`, { cause: lastError });
 }
 
+type YearFetcher = (year: number) => Promise<unknown>;
+const inFlight = new WeakMap<Store, Map<number, Promise<CachedYear | undefined>>>();
+
+async function readArchive(store: Store, year: number): Promise<CachedYear | undefined> {
+  try {
+    const raw = await store.getItem(`holiday:${year}`);
+    if (!raw) return;
+    const value = JSON.parse(raw);
+    if (!Number.isFinite(value.fetchedAt)) return;
+    const data = parseHolidayData(value.data, year);
+    return { data, fetchedAt: value.fetchedAt, refreshFailed: value.refreshFailed === true };
+  } catch {
+    // Corrupt holiday data is replaceable. Never touch the event records.
+    return;
+  }
+}
+
+async function readAttempt(store: Store, year: number): Promise<number> {
+  try {
+    const value = Number(await store.getItem(`holiday-attempt:${year}`));
+    return Number.isFinite(value) ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function refreshYear(
+  store: Store,
+  year: number,
+  fetcher: YearFetcher,
+  now: number,
+  archive?: CachedYear,
+): Promise<CachedYear | undefined> {
+  try {
+    const data = parseHolidayData(await fetcher(year), year);
+    if (!published(data)) throw new Error("上游公告暂不可用");
+    // A separate Raycast command may have updated the same year during the download.
+    const latest = await readArchive(store, year);
+    if (latest && published(latest.data) && latest.fetchedAt > now) return latest;
+    const next = { data, fetchedAt: now };
+    await store.setItem(`holiday:${year}`, JSON.stringify(next));
+    return next;
+  } catch {
+    // Failures update retry metadata only. Never overwrite a successful bulletin with an old copy.
+    const latest = await readArchive(store, year);
+    const current = latest && published(latest.data) ? latest : archive;
+    if (current && current.fetchedAt > now) return current;
+    try {
+      await store.setItem(`holiday-attempt:${year}`, String(now));
+    } catch {
+      // A failed retry marker must not hide the last usable bulletin.
+    }
+    return current && { ...current, refreshFailed: true };
+  }
+}
+
+async function loadYear(
+  year: number,
+  store: Store,
+  fetcher: YearFetcher,
+  now: number,
+  force: boolean,
+  cacheOnly: boolean,
+): Promise<CachedYear | undefined> {
+  let requests = inFlight.get(store);
+  if (!requests) {
+    requests = new Map();
+    inFlight.set(store, requests);
+  }
+  const pending = requests.get(year);
+  if (!cacheOnly && pending) return pending;
+  const [cached, attemptedAt] = await Promise.all([readArchive(store, year), readAttempt(store, year)]);
+  const archive = cached && published(cached.data) ? cached : undefined;
+  if (archive && attemptedAt > archive.fetchedAt) archive.refreshFailed = true;
+  if (cacheOnly) return archive;
+
+  // Another view may have started a download while local storage was being read.
+  const started = requests.get(year);
+  if (started) return started;
+  if (!force) {
+    if (archive) return archive;
+    const previous = Math.max(attemptedAt, cached?.fetchedAt ?? 0);
+    if (previous > 0 && now >= previous && now - previous < 86_400_000) return;
+  }
+  const request = refreshYear(store, year, fetcher, now, archive).finally(() => requests.delete(year));
+  requests.set(year, request);
+  return request;
+}
+
 export async function loadCalendar(
   years: number[],
   store: Store,
-  fetcher: (year: number) => Promise<unknown> = fetchHolidayYear,
+  fetcher: YearFetcher = fetchHolidayYear,
   now = Date.now(),
   force = false,
+  cacheOnly = false,
 ): Promise<Calendar> {
   const result = emptyCalendar();
   const sortedYears = [...new Set(years)].sort((a, b) => a - b);
@@ -91,54 +180,17 @@ export async function loadCalendar(
   for (let offset = 0; offset < sortedYears.length; offset += 4) {
     const rows = await Promise.all(
       sortedYears.slice(offset, offset + 4).map(async (year) => {
-        let cached: CachedYear | undefined;
-        try {
-          const raw = await store.getItem(`holiday:${year}`);
-          if (raw) {
-            const value = JSON.parse(raw);
-            if (typeof value.fetchedAt === "number" && Number.isFinite(value.fetchedAt)) {
-              cached = {
-                data: parseHolidayData(value.data, year),
-                fetchedAt: value.fetchedAt,
-                refreshFailed: value.refreshFailed === true,
-              };
-            }
-          }
-        } catch {
-          /* Corrupt cache is replaceable; event storage is separate. */
-        }
-        const fresh = cached && now >= cached.fetchedAt && now - cached.fetchedAt < 86_400_000;
-        if (cached && fresh && !force)
-          return { year, data: cached.data, fetchedAt: cached.fetchedAt, stale: cached.refreshFailed === true };
-        try {
-          const data = parseHolidayData(await fetcher(year), year);
-          if (!published(data) && cached && published(cached.data)) throw new Error("上游公告暂不可用");
-          await store.setItem(`holiday:${year}`, JSON.stringify({ data, fetchedAt: now }));
-          return { year, data, fetchedAt: now, stale: false };
-        } catch {
-          if (cached) {
-            try {
-              await store.setItem(`holiday:${year}`, JSON.stringify({ ...cached, refreshFailed: true }));
-            } catch {
-              /* A cache write failure must not discard the last usable bulletin. */
-            }
-          }
-          return {
-            year,
-            data: cached?.data,
-            fetchedAt: cached?.fetchedAt,
-            stale: Boolean(cached && published(cached.data)),
-          };
-        }
+        const archive = await loadYear(year, store, fetcher, now, force, cacheOnly);
+        return { year, data: archive?.data, fetchedAt: archive?.fetchedAt, stale: archive?.refreshFailed };
       }),
     );
     for (const row of rows) {
-      if (!row.data || !published(row.data)) result.missingYears.push(row.year);
+      if (!row.data) result.missingYears.push(row.year);
       if (row.stale) result.staleYears.push(row.year);
       result.bulletins[row.year] = {
         papers: row.data?.papers ?? [],
         fetchedAt: row.fetchedAt,
-        state: !row.data || !published(row.data) ? "missing" : row.stale ? "stale" : "ready",
+        state: !row.data ? "missing" : row.stale ? "stale" : "ready",
       };
       for (const day of row.data?.days ?? []) {
         result.days.set(day.date, day.isOffDay);
@@ -149,11 +201,11 @@ export async function loadCalendar(
   return result;
 }
 
-export function calendarWarning(calendar: Calendar, years: number[]): string | undefined {
+export function calendarWarning(calendar: Calendar, years: number[], refreshing = false): string | undefined {
   const missing = years.filter((year) => calendar.missingYears.includes(year));
   const stale = years.filter((year) => calendar.staleYears.includes(year));
   const warnings: string[] = [];
   if (missing.length) warnings.push(`估算：${missing.join("、")} 年公告未发布或无法获取，未知日期按周一至周五计算`);
-  if (stale.length) warnings.push(`${stale.join("、")} 年更新失败，使用缓存`);
+  if (stale.length) warnings.push(`${stale.join("、")} 年${refreshing ? "正在更新，暂用缓存" : "更新失败，使用缓存"}`);
   return warnings.length ? warnings.join("；") : undefined;
 }

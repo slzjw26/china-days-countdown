@@ -1,9 +1,10 @@
 import { Action, ActionPanel, Form, Icon, popToRoot, useNavigation } from "@raycast/api";
 import { randomUUID } from "node:crypto";
 import { useState } from "react";
-import { interval, parseDay, todayInZone } from "../lib/dates";
+import { interval, parseDay, todayInZone, type ExcludedDate } from "../lib/dates";
 import { HolidayCalendar } from "./holiday-calendar";
 import { validateEvent, validateNotes, type CountdownEvent } from "../lib/model";
+import { exclusionSelectionSummary } from "../lib/presentation";
 import { repository, savedToast, showError, timeZone } from "../lib/runtime";
 
 interface Values {
@@ -21,6 +22,7 @@ export function EventForm({ event, onSaved }: { event?: CountdownEvent; onSaved?
   const [dateError, setDateError] = useState<string>();
   const [titleError, setTitleError] = useState<string>();
   const [notesError, setNotesError] = useState<string>();
+  const [excludedDates, setExcludedDates] = useState<ExcludedDate[]>(event?.excludedDates ?? []);
   const [id] = useState(() => event?.id ?? randomUUID());
   const [draft, setDraft] = useState<Values>(() => ({
     title: event?.title ?? "",
@@ -51,6 +53,30 @@ export function EventForm({ event, onSaved }: { event?: CountdownEvent; onSaved?
     );
   }
 
+  function chooseExclusions() {
+    const today = todayInZone(timeZone());
+    let targetDate = draft.targetDate;
+    try {
+      interval(today, targetDate, { ...draft, mode: draft.mode === "workday" ? "workday" : "calendar" });
+    } catch {
+      targetDate = today;
+    }
+    push(
+      <HolidayCalendar
+        today={today}
+        initialDate={targetDate}
+        event={{
+          ...draft,
+          id,
+          targetDate,
+          mode: draft.mode === "workday" ? "workday" : "calendar",
+          excludedDates,
+        }}
+        onApplyExclusions={setExcludedDates}
+      />,
+    );
+  }
+
   async function submit(values: Values) {
     if (busy) return;
     setTitleError(undefined);
@@ -68,7 +94,7 @@ export function EventForm({ event, onSaved }: { event?: CountdownEvent; onSaved?
     }
     let candidate: CountdownEvent;
     try {
-      candidate = validateEvent({ ...values, id });
+      candidate = validateEvent({ ...values, id, excludedDates });
       interval(todayInZone(timeZone()), candidate.targetDate, candidate);
     } catch (error) {
       setDateError(error instanceof Error ? error.message : "请检查输入");
@@ -104,6 +130,12 @@ export function EventForm({ event, onSaved }: { event?: CountdownEvent; onSaved?
             icon={Icon.Calendar}
             shortcut={{ modifiers: ["cmd", "shift"], key: "d" }}
             onAction={chooseDate}
+          />
+          <Action
+            title="管理个人排除日期"
+            icon={Icon.Calendar}
+            shortcut={{ modifiers: ["cmd", "shift"], key: "x" }}
+            onAction={chooseExclusions}
           />
         </ActionPanel>
       }
@@ -158,6 +190,7 @@ export function EventForm({ event, onSaved }: { event?: CountdownEvent; onSaved?
         onChange={(includeTarget) => setDraft((previous) => ({ ...previous, includeTarget }))}
       />
       <Form.Separator />
+      <Form.Description title="个人排除日期" text={exclusionSelectionSummary(excludedDates, draft.mode)} />
       <Form.TextArea
         id="notes"
         title="备注"

@@ -1,9 +1,9 @@
-import { Action, ActionPanel, Grid, Icon, Keyboard, useNavigation } from "@raycast/api";
+import { Action, ActionPanel, environment, Form, Grid, Icon, Keyboard, useNavigation } from "@raycast/api";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { visibleCalendarYears, dayImage, describeDay, monthCells, shiftMonth } from "../lib/calendar";
-import { countDays, requiredYears } from "../lib/dates";
+import { countDays, requiredYears, type ExcludedDate } from "../lib/dates";
 import { emptyCalendar, loadCalendar, type Calendar } from "../lib/holidays";
-import type { CountdownEvent } from "../lib/model";
+import { validateExcludedDates, type CountdownEvent } from "../lib/model";
 import { store } from "../lib/runtime";
 
 export interface HolidayCalendarProps {
@@ -13,6 +13,7 @@ export interface HolidayCalendarProps {
   event?: CountdownEvent;
   onSelect?: (date: string) => void;
   onRefresh?: () => Promise<void>;
+  onApplyExclusions?: (dates: ExcludedDate[]) => void;
 }
 
 /** One month grid serves selection and read-only inspection; editing never mutates storage here. */
@@ -23,8 +24,11 @@ export function HolidayCalendar({
   event,
   onSelect,
   onRefresh,
+  onApplyExclusions,
 }: HolidayCalendarProps) {
   const { pop } = useNavigation();
+  const [excludedDates, setExcludedDates] = useState<ExcludedDate[]>(event?.excludedDates ?? []);
+  const displayEvent = onApplyExclusions && event ? { ...event, excludedDates } : event;
   const [month, setMonth] = useState(initialDate.slice(0, 7));
   const [selected, setSelected] = useState<string | null>(initialDate);
   const [calendar, setCalendar] = useState<Calendar>(initialCalendar ?? emptyCalendar());
@@ -43,13 +47,14 @@ export function HolidayCalendar({
           const previous = calendarRef.current;
           const needed = [
             ...new Set([
-              ...Object.keys(previous.bulletins).map(Number),
               ...visibleCalendarYears(month),
               ...(event?.mode === "workday" ? requiredYears(today, event.targetDate, event) : []),
             ]),
           ];
-          const missing = needed.filter((year) => !previous.bulletins[year]);
-          // Existing event years keep the exact snapshot used by the count until explicit refresh.
+          // A provisional snapshot can arrive before the list finishes downloading the bulletin.
+          const missing = needed.filter(
+            (year) => !previous.bulletins[year] || previous.bulletins[year].state === "missing",
+          );
           const fetched = await loadCalendar(force ? needed : missing, store, undefined, Date.now(), force);
           const next = force
             ? fetched
@@ -57,8 +62,11 @@ export function HolidayCalendar({
                 days: new Map(previous.days),
                 details: new Map(previous.details),
                 bulletins: { ...previous.bulletins, ...fetched.bulletins },
-                missingYears: [...previous.missingYears, ...fetched.missingYears],
-                staleYears: [...previous.staleYears, ...fetched.staleYears],
+                missingYears: [
+                  ...previous.missingYears.filter((year) => !fetched.bulletins[year]),
+                  ...fetched.missingYears,
+                ],
+                staleYears: [...previous.staleYears.filter((year) => !fetched.bulletins[year]), ...fetched.staleYears],
               };
           if (!force)
             for (const [date, detail] of fetched.details) {
@@ -94,23 +102,87 @@ export function HolidayCalendar({
     setSelected(`${value}-01`);
   }
   const selectedDate = selected && monthCells(month).includes(selected) ? selected : undefined;
-  const info = selectedDate ? describeDay(selectedDate, calendar, today, event) : undefined;
+  const info = selectedDate ? describeDay(selectedDate, calendar, today, displayEvent) : undefined;
   const estimated =
     event?.mode === "workday" &&
-    requiredYears(today, event.targetDate, event).some((year) => calendar.missingYears.includes(year));
-  const remaining = event ? countDays(today, event.targetDate, event, calendar.days) : undefined;
+    requiredYears(today, event.targetDate, event).some(
+      (year) => !calendar.bulletins[year] || calendar.bulletins[year].state === "missing",
+    );
+  const remaining = event ? countDays(today, event.targetDate, displayEvent!, calendar.days) : undefined;
   const summary = loading
     ? "正在读取假期…"
-    : event
-      ? `${estimated ? "≈ " : ""}${remaining} ${event.mode === "workday" ? "工作日" : "自然日"}`
-      : "选日后回填 · 休息日也可选";
+    : onApplyExclusions
+      ? `已选 ${excludedDates.length} 天 · ${event?.mode === "calendar" ? "自然日模式不生效" : "仅扣除区间内工作日"}`
+      : event
+        ? `${estimated ? "≈ " : ""}${remaining} ${event.mode === "workday" ? "工作日" : "自然日"}`
+        : "选日后回填 · 休息日也可选";
   const latest = `${Math.min(2199, Number(today.slice(0, 4)) + 20)}${today.slice(4)}`;
   const sourceYears = visibleCalendarYears(month);
 
-  function actions(date?: string) {
-    const explanation = date ? describeDay(date, calendar, today, event).description : "";
+  function toggleExclusion(date: string) {
+    setExcludedDates((previous) =>
+      previous.some((entry) => entry.date === date)
+        ? previous.filter((entry) => entry.date !== date)
+        : [...previous, { date }].sort((a, b) => a.date.localeCompare(b.date)),
+    );
+  }
+
+  function actions(date?: string, explanation = "") {
+    const entry = excludedDates.find((entry) => entry.date === date);
     return (
       <ActionPanel>
+        {date && onApplyExclusions && (
+          <Action
+            title={entry ? "取消排除" : "排除此日期"}
+            icon={entry ? Icon.Minus : Icon.Plus}
+            onAction={() => toggleExclusion(date)}
+          />
+        )}
+        {onApplyExclusions && (
+          <Action
+            title="确认排除日期"
+            icon={Icon.Checkmark}
+            shortcut={{ modifiers: ["cmd"], key: "return" }}
+            onAction={() => {
+              onApplyExclusions(excludedDates);
+              pop();
+            }}
+          />
+        )}
+        {entry && onApplyExclusions && (
+          <Action.Push
+            title="编辑排除原因"
+            icon={Icon.Pencil}
+            shortcut={Keyboard.Shortcut.Common.Edit}
+            target={
+              <ExclusionReasonForm
+                entry={entry}
+                onSave={(reason) =>
+                  setExcludedDates((previous) =>
+                    previous.map((item) =>
+                      item.date === entry.date ? { date: entry.date, ...(reason ? { reason } : {}) } : item,
+                    ),
+                  )
+                }
+                onRemove={() => setExcludedDates((previous) => previous.filter((item) => item.date !== entry.date))}
+              />
+            }
+          />
+        )}
+        {onApplyExclusions && excludedDates.length > 0 && (
+          <ActionPanel.Submenu title={`已选日期（${excludedDates.length}）`} icon={Icon.List}>
+            {excludedDates.map((entry) => (
+              <Action
+                key={entry.date}
+                title={`${entry.date} · ${entry.reason || "个人安排"}`}
+                onAction={() => {
+                  setMonth(entry.date.slice(0, 7));
+                  setSelected(entry.date);
+                }}
+              />
+            ))}
+          </ActionPanel.Submenu>
+        )}
         {date && onSelect && date <= latest && (
           <Action
             title="选择此日期"
@@ -163,7 +235,7 @@ export function HolidayCalendar({
         {sourceYears.map((year) => {
           const bulletin = calendar.bulletins[year];
           const state =
-            bulletin?.state === "ready" ? "已加载" : bulletin?.state === "stale" ? "更新失败，使用缓存" : "假期未确认";
+            bulletin?.state === "ready" ? "已加载" : bulletin?.state === "stale" ? "使用缓存，待更新" : "假期未确认";
           const updated = bulletin?.fetchedAt ? new Date(bulletin.fetchedAt).toLocaleString("zh-CN") : "尚无缓存";
           return (
             <ActionPanel.Section key={year} title={`${year} · ${state} · ${updated}`}>
@@ -191,8 +263,10 @@ export function HolidayCalendar({
       isLoading={loading}
       selectedItemId={selected ?? undefined}
       onSelectionChange={setSelected}
-      navigationTitle={`${onSelect ? "选择目标日期" : "假期日历"} · ${summary}`}
-      searchBarPlaceholder="⌘← / ⌘→ 切月 · ⌘T 今天 · ⌘K 更多"
+      navigationTitle={`${onApplyExclusions ? "个人排除日期" : onSelect ? "选择目标日期" : "假期日历"} · ${summary}`}
+      searchBarPlaceholder={
+        onApplyExclusions ? "回车选 / 取消 · ⌘↩ 确认 · Esc 取消全部修改" : "⌘← / ⌘→ 切月 · ⌘T 今天 · ⌘K 更多"
+      }
       searchBarAccessory={
         <Grid.Dropdown
           tooltip="选择年份"
@@ -206,38 +280,83 @@ export function HolidayCalendar({
       }
       actions={actions()}
     >
-      <Grid.Section
-        title={`${month} · ${summary}`}
-        subtitle={error ?? (loading ? "假期状态加载中" : (info?.description ?? "请选择日期"))}
-      >
-        {monthCells(month).map((date, index) =>
-          date ? (
+      <Grid.Section title={`${month} · ${summary}`} subtitle={error ?? info?.description ?? "请选择日期"}>
+        {monthCells(month).map((date, index) => {
+          if (!date)
+            return <Grid.Item key={`blank-${index}`} id={`blank-${index}`} content={Icon.Minus} actions={actions()} />;
+          const day = describeDay(date, calendar, today, displayEvent);
+          const target = event?.targetDate ?? initialDate;
+          return (
             <Grid.Item
               key={date}
               id={date}
-              content={
-                loading
-                  ? Icon.Clock
-                  : {
-                      tooltip: describeDay(date, calendar, today, event).description,
-                      value: {
-                        source: dayImage(
-                          date,
-                          describeDay(date, calendar, today, event),
-                          today,
-                          event?.targetDate ?? initialDate,
-                          month,
-                        ),
-                      },
-                    }
-              }
-              actions={actions(date)}
+              content={{
+                tooltip: [day.description, date === today ? "今天" : "", date === target ? "目标日期（小旗）" : ""]
+                  .filter(Boolean)
+                  .join(" · "),
+                value: { source: dayImage(date, day, today, target, month, environment?.appearance === "dark") },
+              }}
+              actions={actions(date, day.description)}
             />
-          ) : (
-            <Grid.Item key={`blank-${index}`} id={`blank-${index}`} content={Icon.Minus} actions={actions()} />
-          ),
-        )}
+          );
+        })}
       </Grid.Section>
     </Grid>
+  );
+}
+
+/** Reasons stay in the calendar draft until the entire selection is confirmed. */
+export function ExclusionReasonForm({
+  entry,
+  onSave,
+  onRemove,
+}: {
+  entry: ExcludedDate;
+  onSave: (reason: string | undefined) => void;
+  onRemove: () => void;
+}) {
+  const { pop } = useNavigation();
+  const [reason, setReason] = useState(entry.reason ?? "");
+  const [error, setError] = useState<string>();
+  return (
+    <Form
+      navigationTitle={`${entry.date} · 排除原因`}
+      actions={
+        <ActionPanel>
+          <Action.SubmitForm
+            title="保存原因"
+            onSubmit={(values: { reason: string }) => {
+              try {
+                const validated = validateExcludedDates([{ date: entry.date, reason: values.reason }]);
+                onSave(validated?.[0].reason);
+                pop();
+              } catch (error) {
+                setError(error instanceof Error ? error.message : "请检查排除原因");
+              }
+            }}
+          />
+          <Action
+            title="取消排除此日期"
+            icon={Icon.Minus}
+            onAction={() => {
+              onRemove();
+              pop();
+            }}
+          />
+        </ActionPanel>
+      }
+    >
+      <Form.TextField
+        id="reason"
+        title="原因"
+        placeholder="选填，例如：请假（最多 200 字）"
+        value={reason}
+        error={error}
+        onChange={(value) => {
+          setReason(value);
+          setError(undefined);
+        }}
+      />
+    </Form>
   );
 }

@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadSnapshot, menuTitle } from "../src/lib/snapshot";
+import { loadSnapshot, menuTitle, type Snapshot } from "../src/lib/snapshot";
 import { EventRepository } from "../src/lib/repository";
 import { MemoryStore } from "./support";
+import type { HolidayData } from "../src/lib/holidays";
 
 const now = new Date("2026-09-14T00:00:00Z");
 const event = {
@@ -68,4 +69,112 @@ test("one unsupported range cannot break other events", async () => {
   assert.equal(snapshot.rows[0].remaining, 11);
   assert.ok(snapshot.rows[1].error);
   assert.match(menuTitle(snapshot.rows[1]), /日期超限/);
+});
+
+// Keep the download pending while another reader observes the local snapshot.
+function pendingHolidayRequest() {
+  const years: number[] = [];
+  let finish!: (value: HolidayData) => void;
+  let started!: () => void;
+  const requested = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const response = new Promise<HolidayData>((resolve) => {
+    finish = resolve;
+  });
+  const fetcher = async (year: number) => {
+    years.push(year);
+    started();
+    return response;
+  };
+  return { years, requested, finish, fetcher };
+}
+
+test("manual refresh keeps the local archive visible while the holiday request is pending", async () => {
+  const store = new MemoryStore();
+  await new EventRepository(store).save(event);
+  await store.setItem(
+    "holiday:2026",
+    JSON.stringify({
+      fetchedAt: now.getTime() - 2 * 86_400_000,
+      data: { year: 2026, papers: ["notice"], days: [{ date: "2026-09-25", name: "中秋节", isOffDay: true }] },
+    }),
+  );
+  let cached: Snapshot | undefined;
+  const { requested, finish, fetcher } = pendingHolidayRequest();
+  const loading = loadSnapshot(store, "Asia/Shanghai", true, now, fetcher, (value) => {
+    cached = value;
+  });
+  await requested;
+  assert.ok(cached, "cached countdown must appear while the network promise is still pending");
+  assert.equal(cached.rows[0].remaining, 8);
+  assert.equal(cached.rows[0].estimated, false);
+  assert.equal(cached.rows[0].warning, undefined, "archive age alone must not imply stale holiday rules");
+  finish({
+    year: 2026,
+    papers: ["notice"],
+    days: [
+      { date: "2026-09-25", name: "中秋节", isOffDay: true },
+      { date: "2026-09-20", name: "调休补班", isOffDay: false },
+    ],
+  });
+  assert.equal((await loading).rows[0].remaining, 9);
+});
+
+test("without holiday cache the first local result is estimated and remains readable offline", async () => {
+  const store = new MemoryStore();
+  await new EventRepository(store).save(event);
+  const calls: string[] = [];
+  let cached: Snapshot | undefined;
+  const result = await loadSnapshot(
+    store,
+    "Asia/Shanghai",
+    false,
+    now,
+    async () => {
+      calls.push("download");
+      throw new Error("offline");
+    },
+    (value) => {
+      calls.push("local");
+      cached = value;
+    },
+  );
+  assert.deepEqual(calls, ["local", "download"]);
+  assert.ok(cached);
+  assert.equal(cached.rows[0].estimated, true);
+  assert.match(cached.rows[0].warning ?? "", /估算/);
+  assert.equal(result.rows[0].estimated, true);
+  assert.equal(result.rows[0].remaining, 9);
+});
+
+test("overlapping snapshots show a local estimate then share the first year's download", async () => {
+  const store = new MemoryStore();
+  await new EventRepository(store).save(event);
+  const { years, requested, finish, fetcher } = pendingHolidayRequest();
+  const first = loadSnapshot(store, "Asia/Shanghai", false, now, fetcher);
+  await requested;
+
+  let cached: Snapshot | undefined;
+  const second = loadSnapshot(store, "Asia/Shanghai", false, now, fetcher, (value) => {
+    cached = value;
+  });
+  // Drain local storage reads before releasing the first request.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.ok(cached, "the second reader must see the local estimate while the request is pending");
+  assert.equal(cached.rows[0].estimated, true);
+  assert.equal(cached.rows[0].remaining, 9);
+
+  finish({
+    year: 2026,
+    papers: ["notice"],
+    days: [{ date: "2026-09-25", name: "中秋节", isOffDay: true }],
+  });
+  const results = await Promise.all([first, second]);
+  assert.deepEqual(years, [2026]);
+  for (const result of results) {
+    assert.equal(result.rows[0].remaining, 8);
+    assert.equal(result.rows[0].estimated, false);
+    assert.equal(result.rows[0].warning, undefined);
+  }
 });

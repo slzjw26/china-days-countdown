@@ -9,19 +9,27 @@ export function useCountdowns(menu = false) {
   const [isLoading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
   const sequence = useRef(0);
-  const reload = useCallback(async (force = false) => {
-    const ticket = ++sequence.current;
-    setLoading(true);
-    setError(undefined);
-    try {
-      const value = await loadSnapshot(store, timeZone(), force);
-      if (ticket === sequence.current) setSnapshot(value);
-    } catch (error) {
-      if (ticket === sequence.current) setError(error instanceof Error ? error.message : "读取失败，请重试");
-    } finally {
-      if (ticket === sequence.current) setLoading(false);
-    }
-  }, []);
+  const reload = useCallback(
+    async (force = false) => {
+      const ticket = ++sequence.current;
+      setLoading(true);
+      setError(undefined);
+      try {
+        const value = await loadSnapshot(store, timeZone(), force, undefined, undefined, (cached) => {
+          if (ticket !== sequence.current) return;
+          setSnapshot(cached);
+          // Keep menu background commands alive until refresh finishes, but make view commands usable now.
+          if (!menu && !force) setLoading(false);
+        });
+        if (ticket === sequence.current) setSnapshot(value);
+      } catch (error) {
+        if (ticket === sequence.current) setError(error instanceof Error ? error.message : "读取失败，请重试");
+      } finally {
+        if (ticket === sequence.current) setLoading(false);
+      }
+    },
+    [menu],
+  );
   useEffect(() => {
     async function initialize() {
       try {
