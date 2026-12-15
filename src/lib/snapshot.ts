@@ -28,6 +28,7 @@ export async function loadSnapshot(
   force = false,
   now = new Date(),
   fetcher = fetchHolidayYear,
+  onCached?: (snapshot: Snapshot) => void,
 ): Promise<Snapshot> {
   const today = todayInZone(zone, now);
   const repository = new EventRepository(store);
@@ -48,23 +49,22 @@ export async function loadSnapshot(
       return { event, years: [], error: error instanceof Error ? error.message : "日期计算失败" };
     }
   });
-  const calendar = await loadCalendar(
-    requests.flatMap((item) => item.years),
-    store,
-    fetcher,
-    now.getTime(),
-    force,
-  );
-  const rows = requests.map(({ event, years, error }): CountdownRow => ({
-    event,
-    error,
-    expired: event.targetDate < today,
-    remaining: error ? 0 : countDays(today, event.targetDate, event, calendar.days),
-    naturalDays: error ? 0 : countDays(today, event.targetDate, { ...event, mode: "calendar" }),
-    estimated: years.some((year) => calendar.missingYears.includes(year)),
-    warning: calendarWarning(calendar, years),
-  }));
-  return { calendar, today, rows, pinnedId, invalidCount, menuEnabled: enabled === "true" };
+  function snapshot(calendar: Calendar, refreshing = false): Snapshot {
+    const rows = requests.map(({ event, years, error }): CountdownRow => ({
+      event,
+      error,
+      expired: event.targetDate < today,
+      remaining: error ? 0 : countDays(today, event.targetDate, event, calendar.days),
+      naturalDays: error ? 0 : countDays(today, event.targetDate, { ...event, mode: "calendar" }),
+      estimated: years.some((year) => calendar.missingYears.includes(year)),
+      warning: calendarWarning(calendar, years, refreshing),
+    }));
+    return { calendar, today, rows, pinnedId, invalidCount, menuEnabled: enabled === "true" };
+  }
+  const years = requests.flatMap((item) => item.years);
+  // Publish saved events immediately; refresh the same snapshot's holiday rules afterwards.
+  if (onCached) onCached(snapshot(await loadCalendar(years, store, fetcher, now.getTime(), false, true), force));
+  return snapshot(await loadCalendar(years, store, fetcher, now.getTime(), force));
 }
 
 export function menuTitle(row?: CountdownRow): string {

@@ -1,4 +1,4 @@
-import { parseDay, type CountOptions } from "./dates";
+import { parseDay, type ExcludedDate, type CountOptions } from "./dates";
 
 export interface CountdownEvent extends CountOptions {
   id: string;
@@ -15,6 +15,22 @@ export function validateNotes(value: unknown): string | undefined {
   return value.trim() ? value.replace(/\r\n?/g, "\n") : undefined;
 }
 
+/** Normalize optional personal dates without changing official calendars or older events. */
+export function validateExcludedDates(value: unknown): ExcludedDate[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new Error("个人排除日期须为日期列表");
+  const entries = new Map<string, ExcludedDate>();
+  for (const item of value) {
+    if (!item || typeof item !== "object" || typeof item.date !== "string") throw new Error("个人排除日期无效");
+    parseDay(item.date);
+    if (item.reason !== undefined && (typeof item.reason !== "string" || [...item.reason].length > 200))
+      throw new Error("排除原因须为不超过 200 字的文本");
+    const reason = item.reason?.trim() || entries.get(item.date)?.reason;
+    entries.set(item.date, { date: item.date, ...(reason ? { reason } : {}) });
+  }
+  return entries.size ? [...entries.values()].sort((a, b) => a.date.localeCompare(b.date)) : undefined;
+}
+
 /** Validate both form values and persisted records at their boundary. */
 export function validateEvent(value: unknown): CountdownEvent {
   if (!value || typeof value !== "object") throw new Error("事件数据格式错误");
@@ -27,6 +43,7 @@ export function validateEvent(value: unknown): CountdownEvent {
   if (v.mode !== "calendar" && v.mode !== "workday") throw new Error("计算模式无效");
   if (typeof v.includeToday !== "boolean" || typeof v.includeTarget !== "boolean") throw new Error("日期包含选项无效");
   const notes = validateNotes(v.notes);
+  const excludedDates = validateExcludedDates(v.excludedDates);
   return {
     id: v.id,
     title: v.title.trim(),
@@ -35,6 +52,7 @@ export function validateEvent(value: unknown): CountdownEvent {
     includeToday: v.includeToday,
     includeTarget: v.includeTarget,
     ...(notes === undefined ? {} : { notes }),
+    ...(excludedDates === undefined ? {} : { excludedDates }),
   };
 }
 

@@ -115,3 +115,79 @@ test("selection marks exactly one mode, including fallback for deleted pins", ()
     assert.equal(choices.find((choice) => choice.selected)?.disabled, true);
   }
 });
+
+test("range emphasis follows interval membership, including holidays and personal exclusions", async () => {
+  const calendar = await loadCalendar([2026], new MemoryStore(), async () => fixture, 1234);
+  const current = { ...event, excludedDates: [{ date: "2026-09-28" }] };
+  const appearance = (date: string) =>
+    dayAppearance(date, describeDay(date, calendar, "2026-09-16", current), "2026-09");
+  assert.equal(appearance("2026-10-01").opacity, 1, "adjacent-month dates inside the interval must stay bright");
+  assert.equal(appearance("2026-09-25").opacity, 1, "holidays are inside the interval despite not counting");
+  assert.equal(appearance("2026-09-28").opacity, 1, "personal exclusions retain range emphasis");
+  assert.ok(appearance("2026-09-15").opacity < 1);
+  assert.ok(appearance("2026-10-23").opacity < 1);
+  const plain = describeDay("2026-09-15", calendar, "2026-09-16");
+  assert.equal(dayAppearance("2026-09-15", plain, "2026-09").opacity, 1);
+});
+
+test("range endpoints follow inclusion options, not the first or last working day", async () => {
+  const { dayImage } = await import("../src/lib/calendar");
+  const calendar = await loadCalendar([2026], new MemoryStore(), async () => fixture, 1234);
+  const current = { ...event, targetDate: "2026-09-26", includeTarget: false };
+  const start = describeDay("2026-09-19", calendar, "2026-09-18", current);
+  const end = describeDay("2026-09-25", calendar, "2026-09-18", current);
+  assert.equal(start.rangeStart, true);
+  assert.equal(start.counted, false);
+  assert.equal(end.rangeEnd, true);
+  assert.equal(end.counted, false);
+  const svg = (date: string, day: typeof start) =>
+    Buffer.from(dayImage(date, day, "2026-09-18", current.targetDate).split(",")[1], "base64").toString();
+  assert.match(svg("2026-09-19", start), /M4 77 V13 Q4 4 13 4 H147/);
+  assert.match(svg("2026-09-25", end), /M13 4 H147 Q156 4 156 13 V77/);
+  const single = describeDay("2026-09-19", calendar, "2026-09-18", { ...current, targetDate: "2026-09-20" });
+  assert.match(svg("2026-09-19", single), /M4 77 V13 Q4 4 13 4 H147 Q156 4 156 13 V77/);
+  const empty = describeDay("2026-09-18", calendar, "2026-09-18", { ...current, targetDate: "2026-09-18" });
+  assert.equal(empty.rangeStart, false);
+  assert.equal(empty.rangeEnd, false);
+  const picker = describeDay("2026-09-19", calendar, "2026-09-18");
+  assert.equal(picker.rangeStart, false);
+  assert.equal(picker.rangeEnd, false);
+});
+
+test("today and target retain range lines and the excluded target stays separate from the endpoint", async () => {
+  const { dayImage } = await import("../src/lib/calendar");
+  const calendar = await loadCalendar([2026], new MemoryStore(), async () => fixture, 1234);
+  const current = { ...event, includeToday: true };
+  const svg = (date: string, includeTarget = true) =>
+    Buffer.from(
+      dayImage(
+        date,
+        describeDay(date, calendar, "2026-10-20", { ...current, includeTarget }),
+        "2026-10-20",
+        current.targetDate,
+      ).split(",")[1],
+      "base64",
+    ).toString();
+  assert.match(svg("2026-10-20"), /M4 77 V13 Q4 4 13 4 H147/);
+  assert.match(svg("2026-10-22"), /M13 4 H147 Q156 4 156 13 V77/);
+  assert.match(svg("2026-10-21", false), /M13 4 H147 Q156 4 156 13 V77/);
+  assert.doesNotMatch(svg("2026-10-22", false), /H147/);
+  assert.match(svg("2026-10-22", false), /<title>目标日期<\/title>/);
+});
+
+test("today and target markers preserve the holiday name in both themes", async () => {
+  const { dayImage } = await import("../src/lib/calendar");
+  const calendar = await loadCalendar([2026], new MemoryStore(), async () => fixture, 1234);
+  const date = "2026-10-01";
+  const current = { ...event, targetDate: date, includeToday: true };
+  for (const dark of [false, true]) {
+    const svg = Buffer.from(
+      dayImage(date, describeDay(date, calendar, date, current), date, date, "2026-09", dark).split(",")[1],
+      "base64",
+    ).toString();
+    assert.match(svg, />今天<\/text>/);
+    assert.match(svg, /10月 国庆节<\/text>/);
+    assert.match(svg, /<title>目标日期<\/title>/);
+    assert.match(svg, /− 不计/);
+  }
+});

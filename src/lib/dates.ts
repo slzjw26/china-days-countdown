@@ -1,9 +1,15 @@
 /** Calendar dates are UTC day ordinals, never local-midnight millisecond durations. */
 const DAY_MS = 86_400_000;
+export interface ExcludedDate {
+  date: string;
+  reason?: string;
+}
+
 export interface CountOptions {
   mode: "calendar" | "workday";
   includeToday: boolean;
   includeTarget: boolean;
+  excludedDates?: ExcludedDate[];
 }
 
 export function parseDay(value: string): number {
@@ -40,6 +46,13 @@ export function interval(today: string, target: string, options: CountOptions): 
   return [first + (options.includeToday ? 0 : 1), last - (options.includeTarget ? 0 : 1)];
 }
 
+/** Official overrides take priority over the weekday fallback. */
+export function isWorkday(date: string, days: ReadonlyMap<string, boolean>): boolean {
+  const off = days.get(date);
+  const week = new Date(parseDay(date) * DAY_MS).getUTCDay();
+  return off === false || (off === undefined && week >= 1 && week <= 5);
+}
+
 export function countDays(
   today: string,
   target: string,
@@ -48,11 +61,11 @@ export function countDays(
 ): number {
   const [start, end] = interval(today, target, options);
   if (options.mode === "calendar") return Math.max(0, end - start + 1);
+  const excluded = new Set(options.excludedDates?.map((entry) => entry.date));
   let count = 0;
   for (let day = start; day <= end; day++) {
-    const off = days.get(formatDay(day));
-    const weekDay = new Date(day * DAY_MS).getUTCDay();
-    if (off === false || (off === undefined && weekDay >= 1 && weekDay <= 5)) count++;
+    const date = formatDay(day);
+    if (!excluded.has(date) && isWorkday(date, days)) count++;
   }
   return count;
 }

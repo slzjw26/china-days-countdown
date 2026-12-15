@@ -1,7 +1,7 @@
 import { Action, ActionPanel, Color, Detail, Icon, Keyboard } from "@raycast/api";
 import { useCallback } from "react";
 import { useCountdowns } from "../hooks/use-countdowns";
-import { calculationStatus, dateRangeLabel, notesMarkdown } from "../lib/presentation";
+import { calculationStatus, dateRangeLabel, exclusionsMarkdown, notesMarkdown } from "../lib/presentation";
 import { EventForm } from "./event-form";
 import { HolidayCalendar } from "./holiday-calendar";
 
@@ -34,7 +34,7 @@ export function EventDetail({ eventId, onChanged }: { eventId: string; onChanged
     <Detail
       isLoading={isLoading}
       navigationTitle={event.title}
-      markdown={`## ${title}\n\n# ${result}\n\n${event.mode === "workday" && !row.expired && !row.error ? `所选区间共 ${row.naturalDays} 个自然日\n\n` : ""}${status?.tone === "warning" ? `> ⚠ ${status.message}\n\n` : ""}---\n\n${notesMarkdown(event.notes)}`}
+      markdown={`## ${title}\n\n# ${result}\n\n${event.mode === "workday" && !row.expired && !row.error ? `所选区间共 ${row.naturalDays} 个自然日\n\n` : ""}${status?.tone === "warning" ? `> ⚠ ${status.message}\n\n` : ""}${row.error ? "" : exclusionsMarkdown(snapshot.today, event, snapshot.calendar, row.estimated)}---\n\n${notesMarkdown(event.notes)}`}
       metadata={
         <Detail.Metadata>
           <Detail.Metadata.Label

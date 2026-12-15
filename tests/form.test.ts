@@ -115,8 +115,15 @@ function harness(nested: boolean) {
       const field = fields().find((e) => e.props.id === id)!;
       (field.props.onChange as (v: unknown) => void)(value);
     },
+    exclusionSummary: () => fields().find((e) => e.props.title === "个人排除日期")?.props.text as string,
     value: (id: string) => fields().find((e) => e.props.id === id)?.props.value,
     error: (id: string) => fields().find((e) => e.props.id === id)?.props.error,
+    openExclusions: () => {
+      const choose = action("管理个人排除日期");
+      assert.ok(choose);
+      (choose.props.onAction as () => void)();
+      return pushed!;
+    },
     openCalendar: () => {
       const choose = action("从假期日历选择");
       assert.ok(choose, "form must expose calendar selection");
@@ -178,4 +185,54 @@ test("form saves notes and reports over-limit errors on notes rather than date",
   assert.equal((await app.repository.list()).events.length, 0);
   await app.submit({ ...values, notes: "本地备注\n第二行" });
   assert.equal((await app.repository.list()).events[0].notes, "本地备注\n第二行");
+});
+
+test("excluded-date draft applies without losing fields, survives mode changes, and saves with the event", async () => {
+  const app = harness(false);
+  app.change("title", "保留名称");
+  app.change("targetDate", "2026-09-25");
+  app.change("notes", "保留备注");
+  const calendar = app.openExclusions();
+  (calendar.props.onApplyExclusions as (dates: unknown[]) => void)([{ date: "2026-09-21", reason: "请假" }]);
+  assert.equal(app.value("title"), "保留名称");
+  assert.equal(app.value("targetDate"), "2026-09-25");
+  assert.equal(app.value("notes"), "保留备注");
+  app.change("mode", "calendar");
+  const reopened = app.openExclusions();
+  assert.equal((reopened.props.event as { excludedDates: { date: string }[] }).excludedDates[0].date, "2026-09-21");
+  // Leaving this second calendar without applying must retain the earlier draft.
+  await app.submit({ ...values, mode: "calendar" });
+  assert.deepEqual((await app.repository.list()).events[0].excludedDates, [{ date: "2026-09-21", reason: "请假" }]);
+});
+
+test("form summary shows all four selected days as two complete ranges", () => {
+  const app = harness(false);
+  const calendar = app.openExclusions();
+  (calendar.props.onApplyExclusions as (dates: unknown[]) => void)(
+    ["2026-09-28", "2026-09-29", "2026-09-30", "2026-10-08"].map((date) => ({ date })),
+  );
+  assert.equal(
+    app.exclusionSummary(),
+    "已选 4 天 · 仅扣除区间内工作日\n2026-09-28 → 2026-09-30 · 3 天\n2026-10-08 · 1 天\n⌘⇧X 管理日期与原因",
+  );
+  app.change("mode", "calendar");
+  assert.match(app.exclusionSummary(), /自然日模式不生效/);
+  assert.match(app.exclusionSummary(), /2026-10-08 · 1 天/);
+});
+
+test("form truncates by ranges rather than days and separates different reasons", () => {
+  const app = harness(true);
+  const calendar = app.openExclusions();
+  (calendar.props.onApplyExclusions as (dates: unknown[]) => void)([
+    { date: "2026-09-28", reason: "请假" },
+    { date: "2026-09-29", reason: "出行" },
+    { date: "2026-09-30", reason: "出行" },
+    { date: "2026-10-08" },
+    { date: "2026-10-10" },
+    { date: "2026-10-12" },
+  ]);
+  assert.equal(
+    app.exclusionSummary(),
+    "已选 6 天 · 仅扣除区间内工作日\n2026-09-28 · 1 天\n2026-09-29 → 2026-09-30 · 2 天\n2026-10-08 · 1 天\n另有 2 段\n⌘⇧X 管理日期与原因",
+  );
 });
