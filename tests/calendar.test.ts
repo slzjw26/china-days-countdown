@@ -2,11 +2,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   monthCells,
+  monthFocus,
   shiftMonth,
   describeDay,
+  daySummary,
   calendarYears,
   visibleCalendarYears,
   dayAppearance,
+  dayImage,
 } from "../src/lib/calendar";
 import { selectionOptions } from "../src/lib/selection";
 import { emptyCalendar, loadCalendar } from "../src/lib/holidays";
@@ -31,6 +34,16 @@ const fixture = {
   ],
 };
 
+test("six-week layouts fill even four-week months and include December overrides in a November ending Sunday", () => {
+  assert.equal(monthCells("2027-02", true).length, 42);
+  assert.equal(monthCells("2027-02", true).at(-1), "2027-03-14");
+  assert.equal(monthCells("2027-01", true).at(-1), "2027-02-07");
+  assert.equal(monthCells("2026-08", true).length, 42);
+  assert.equal(monthCells("2199-12", true).at(-1), null);
+  assert.deepEqual(visibleCalendarYears("2025-11"), [2025]);
+  assert.deepEqual(visibleCalendarYears("2025-11", true), [2025, 2026]);
+});
+
 test("month cells align Monday first, include leap day and complete whole weeks", () => {
   const cells = monthCells("2026-09");
   assert.equal(cells.length, 35);
@@ -44,6 +57,27 @@ test("month cells align Monday first, include leap day and complete whole weeks"
   assert.ok(monthCells("2028-02").includes("2028-02-29"));
   assert.equal(shiftMonth("2026-12", 1), "2027-01");
   assert.equal(shiftMonth("2026-01", -1), "2025-12");
+});
+
+test("month navigation keeps the day across years and clamps to the last valid day", () => {
+  assert.equal(monthFocus("2027-01", "2026-12-18"), "2027-01-18");
+  assert.equal(monthFocus("2026-04", "2026-03-31"), "2026-04-30");
+  assert.equal(monthFocus("2028-02", "2028-01-31"), "2028-02-29");
+  assert.equal(monthFocus("2029-02", "2028-02-29"), "2029-02-28");
+  assert.equal(monthFocus("1900-02", null), "1900-02-01");
+  assert.equal(monthFocus("2199-12", "blank-32"), "2199-12-01");
+});
+
+test("focus summaries distinguish ordinary, rest, makeup and unconfirmed dates", async () => {
+  const calendar = await loadCalendar([2026], new MemoryStore(), async () => fixture, 1234);
+  const summary = (date: string) => daySummary(date, describeDay(date, calendar, "2026-09-14"));
+  assert.equal(summary("2026-09-14"), "周一 · 工作日");
+  assert.equal(summary("2026-09-19"), "周六 · 周末");
+  assert.equal(summary("2026-09-20"), "周日 · 国庆节补班");
+  assert.equal(summary("2026-09-25"), "周五 · 中秋节放假");
+  assert.equal(summary("2027-01-04"), "周一 · 假期未确认");
+  calendar.bulletins[2026].state = "missing";
+  assert.equal(summary("2026-09-25"), "周五 · 中秋节放假 · 假期未确认");
 });
 
 test("date explanations match countdown: explicit holidays and make-up work override weekdays", async () => {
@@ -86,6 +120,30 @@ test("unknown calendars never label weekday rules as confirmed holiday informati
   assert.equal(day.uncertain, true);
   assert.match(day.description, /未确认/);
   assert.deepEqual(calendarYears("2026-12"), [2026, 2027]);
+});
+
+test("calendar cells suppress repeated labels but keep boundary badges and full explanations", async () => {
+  const calendar = await loadCalendar([2026], new MemoryStore(), async () => fixture, 1234);
+  const today = "2026-09-14";
+  const outside = describeDay("2026-09-11", calendar, today, event);
+  assert.equal(outside.participation, "区间外");
+  assert.match(outside.description, /不在计数区间/);
+  assert.equal(dayAppearance("2026-09-11", outside, "2026-09").status, "");
+  for (const dark of [false, true]) {
+    const svg = (date: string, day = describeDay(date, calendar, today, event)) =>
+      Buffer.from(dayImage(date, day, today, event.targetDate, "2026-09", dark).split(",")[1], "base64").toString();
+    assert.doesNotMatch(svg("2026-09-11"), /区间外|工作日/);
+    assert.doesNotMatch(svg("2026-09-15", describeDay("2026-09-15", calendar, today)), /工作日/);
+    assert.doesNotMatch(svg("2026-09-15"), /工作日/);
+    assert.match(svg("2026-09-15"), /✓ 计入/);
+    assert.match(svg(today), /今天不计/);
+    assert.match(svg("2026-09-19"), /周末/);
+    assert.match(svg("2026-09-20"), />班</);
+    assert.match(svg("2026-09-25"), />休</);
+    assert.match(svg("2026-09-15", describeDay("2026-09-15", emptyCalendar(), today)), /假期未确认/);
+    const fill = (date: string) => svg(date).match(/<rect [^>]*fill="([^"]+)"/)?.[1];
+    assert.notEqual(fill("2026-09-19"), fill("2026-09-25"));
+  }
 });
 
 test("calendar exposes actual cached bulletin metadata, including failed refresh status", async () => {
@@ -131,7 +189,6 @@ test("range emphasis follows interval membership, including holidays and persona
 });
 
 test("range endpoints follow inclusion options, not the first or last working day", async () => {
-  const { dayImage } = await import("../src/lib/calendar");
   const calendar = await loadCalendar([2026], new MemoryStore(), async () => fixture, 1234);
   const current = { ...event, targetDate: "2026-09-26", includeTarget: false };
   const start = describeDay("2026-09-19", calendar, "2026-09-18", current);
@@ -155,7 +212,6 @@ test("range endpoints follow inclusion options, not the first or last working da
 });
 
 test("today and target retain range lines and the excluded target stays separate from the endpoint", async () => {
-  const { dayImage } = await import("../src/lib/calendar");
   const calendar = await loadCalendar([2026], new MemoryStore(), async () => fixture, 1234);
   const current = { ...event, includeToday: true };
   const svg = (date: string, includeTarget = true) =>
@@ -176,7 +232,6 @@ test("today and target retain range lines and the excluded target stays separate
 });
 
 test("today and target markers preserve the holiday name in both themes", async () => {
-  const { dayImage } = await import("../src/lib/calendar");
   const calendar = await loadCalendar([2026], new MemoryStore(), async () => fixture, 1234);
   const date = "2026-10-01";
   const current = { ...event, targetDate: date, includeToday: true };
@@ -190,4 +245,50 @@ test("today and target markers preserve the holiday name in both themes", async 
     assert.match(svg, /<title>目标日期<\/title>/);
     assert.match(svg, /− 不计/);
   }
+});
+
+test("inactive exclusions keep the original participation and a separate selection tick", async () => {
+  const calendar = await loadCalendar([2026], new MemoryStore(), async () => fixture, 1234);
+  const today = "2026-09-14";
+  for (const [date, mode, status] of [
+    ["2026-09-25", "workday", "− 不计"],
+    ["2026-09-20", "calendar", "✓ 计入"],
+    ["2026-09-14", "workday", "今天不计"],
+    ["2026-10-23", "workday", "区间外"],
+  ] as const) {
+    const current = { ...event, mode };
+    const original = describeDay(date, calendar, today, current);
+    const selected = describeDay(date, calendar, today, { ...current, excludedDates: [{ date }] });
+    assert.equal(selected.exclusionActive, false);
+    const month = date.slice(0, 7);
+    assert.deepEqual(dayAppearance(date, selected, month), dayAppearance(date, original, month));
+    for (const dark of [false, true]) {
+      const svg = Buffer.from(dayImage(date, selected, today, date, month, dark).split(",")[1], "base64").toString();
+      assert.equal(selected.participation, status);
+      if (status === "区间外") assert.doesNotMatch(svg, /区间外/);
+      else assert.ok(svg.includes(status));
+      const before = Buffer.from(dayImage(date, original, today, date, month, dark).split(",")[1], "base64").toString();
+      const flagPosition = (image: string) => image.match(/<g transform="([^"]+)"[^>]*><title>目标日期/)?.[1];
+      assert.equal(flagPosition(svg), flagPosition(before), "toggling the exclusion must not shift the target flag");
+      assert.ok(svg.includes("已选排除日期"));
+      assert.ok(svg.includes("目标日期"));
+    }
+  }
+});
+
+test("a deducted makeup day is highlighted while missing bulletins keep the estimate explicit", async () => {
+  const calendar = await loadCalendar([2026], new MemoryStore(), async () => fixture, 1234);
+  const today = "2026-09-14";
+  const makeup = "2026-09-20";
+  const active = describeDay(makeup, calendar, today, { ...event, excludedDates: [{ date: makeup }] });
+  const original = describeDay(makeup, calendar, today, event);
+  assert.notEqual(
+    dayAppearance(makeup, active, "2026-09").background,
+    dayAppearance(makeup, original, "2026-09").background,
+  );
+  const unknown = describeDay("2026-09-21", emptyCalendar(), today, {
+    ...event,
+    excludedDates: [{ date: "2026-09-21" }],
+  });
+  assert.match(dayAppearance("2026-09-21", unknown, "2026-09").status, /≈.*排除/);
 });

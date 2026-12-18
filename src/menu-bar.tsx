@@ -1,20 +1,14 @@
 import { Icon, launchCommand, LaunchType, MenuBarExtra } from "@raycast/api";
 import { useCountdowns } from "./hooks/use-countdowns";
-import { selectEvent } from "./lib/model";
+import { featuredRows } from "./lib/overview";
 import { selectionOptions } from "./lib/selection";
 import { repository, showError, store } from "./lib/runtime";
 import { menuTitle } from "./lib/snapshot";
 
 export default function Command() {
-  const { snapshot, isLoading, error, reload } = useCountdowns(true);
-  const chosen =
-    snapshot &&
-    selectEvent(
-      snapshot.rows.map((row) => row.event),
-      snapshot.pinnedId,
-      snapshot.today,
-    );
-  const row = snapshot?.rows.find((item) => item.event.id === chosen?.id);
+  const { snapshot, isLoading, error, reload } = useCountdowns("menu");
+  const row = snapshot && featuredRows(snapshot)[0];
+  const compact = snapshot?.menuCompact;
 
   const options = selectionOptions(snapshot?.rows.map((item) => item.event) ?? [], snapshot?.pinnedId);
   async function pin(id?: string) {
@@ -26,21 +20,28 @@ export default function Command() {
       await showError("设置失败", error);
     }
   }
-  async function openList() {
+  async function openList(eventId?: string) {
     try {
-      await launchCommand({ name: "countdowns", type: LaunchType.UserInitiated });
+      await launchCommand({
+        name: "countdowns",
+        type: LaunchType.UserInitiated,
+        context: eventId ? { eventId } : undefined,
+      });
     } catch (error) {
       await showError("打开列表失败", error);
     }
   }
-  if (!isLoading && snapshot && !snapshot.menuEnabled) return null;
+  if (snapshot ? !snapshot.menuEnabled : !isLoading && !error) return null;
   return (
     <MenuBarExtra
       icon={error ? Icon.Warning : Icon.Calendar}
       isLoading={isLoading}
-      title={error ? "倒计时读取失败" : snapshot ? menuTitle(row) : "倒计时…"}
-      tooltip={error ?? `${row?.event.title ?? "中国工作日倒计时"}${row?.warning ? `：${row.warning}` : ""}`}
+      title={error ? "倒计时读取失败" : snapshot ? menuTitle(row, snapshot.today, compact) : "倒计时…"}
+      tooltip={
+        error ?? `${compact || !row ? "中国工作日倒计时" : row.event.title}${row?.warning ? ` · ${row.warning}` : ""}`
+      }
     >
+      {row && <MenuBarExtra.Item title={menuTitle(row, snapshot?.today)} />}
       <MenuBarExtra.Item title={`今天：${snapshot?.today ?? "加载中"}`} />
       {row && (
         <MenuBarExtra.Item
@@ -53,8 +54,9 @@ export default function Command() {
         <MenuBarExtra.Item title={`${snapshot.invalidCount} 条本地记录无法读取，原始数据已保留`} icon={Icon.Warning} />
       )}
       <MenuBarExtra.Separator />
-      <MenuBarExtra.Item title="查看和管理倒计时" icon={Icon.List} onAction={openList} />
-      <MenuBarExtra.Submenu title="选择显示事件" icon={Icon.Pin}>
+      {row && <MenuBarExtra.Item title="查看事项详情" icon={Icon.Document} onAction={() => openList(row.event.id)} />}
+      <MenuBarExtra.Item title="查看和管理倒计时" icon={Icon.List} onAction={() => openList()} />
+      <MenuBarExtra.Submenu title="选择首选事项" icon={Icon.Pin}>
         {options.map((option) => (
           <MenuBarExtra.Item
             key={option.id ?? "automatic"}
@@ -63,6 +65,17 @@ export default function Command() {
           />
         ))}
       </MenuBarExtra.Submenu>
+      <MenuBarExtra.Item
+        title={compact ? "显示事项名称" : "精简为仅显示天数"}
+        onAction={async () => {
+          try {
+            await store.setItem("settings:menu-compact", String(!compact));
+            await reload();
+          } catch (error) {
+            await showError("菜单栏样式设置失败", error);
+          }
+        }}
+      />
       <MenuBarExtra.Item title="刷新节假日数据" icon={Icon.ArrowClockwise} onAction={() => reload(true)} />
       <MenuBarExtra.Item
         title="隐藏菜单栏"

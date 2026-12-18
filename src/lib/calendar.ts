@@ -4,13 +4,30 @@ import type { CountdownEvent } from "./model";
 
 export const weekNames = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
-/** Adjacent dates complete Monday–Sunday weeks; only unsupported boundary years stay blank. */
-export function monthCells(month: string): (string | null)[] {
+export function weekday(date: string) {
+  return weekNames[new Date(`${date}T00:00:00Z`).getUTCDay()];
+}
+
+function monthInfo(month: string) {
   const first = parseDay(`${month}-01`);
   const date = new Date(first * 86_400_000);
   const offset = (date.getUTCDay() + 6) % 7;
   const length = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
-  return Array.from({ length: Math.ceil((offset + length) / 7) * 7 }, (_, index) => {
+  return { first, offset, length };
+}
+
+/** Retain the focused day when switching months, including a shorter month or a leap year. */
+export function monthFocus(month: string, selected?: string | null): string {
+  const { first, length } = monthInfo(month);
+  const day = selected && /^\d{4}-\d{2}-\d{2}$/.test(selected) ? Number(selected.slice(8)) : 1;
+  return formatDay(first + Math.max(1, Math.min(day, length)) - 1);
+}
+
+/** Adjacent dates complete Monday–Sunday weeks; only unsupported boundary years stay blank. */
+export function monthCells(month: string, sixWeeks = false): (string | null)[] {
+  const { first, offset, length } = monthInfo(month);
+  const weeks = sixWeeks ? 6 : Math.ceil((offset + length) / 7);
+  return Array.from({ length: weeks * 7 }, (_, index) => {
     const day = first + index - offset;
     return day < parseDay("1900-01-01") || day > parseDay("2199-12-31") ? null : formatDay(day);
   });
@@ -30,10 +47,10 @@ export function calendarYears(month: string): number[] {
 }
 
 /** Include holiday sources for selectable adjacent dates, including cross-year padding. */
-export function visibleCalendarYears(month: string): number[] {
-  return [...new Set(monthCells(month).flatMap((date) => (date ? calendarYears(date.slice(0, 7)) : [])))].sort(
-    (a, b) => a - b,
-  );
+export function visibleCalendarYears(month: string, sixWeeks = false): number[] {
+  return [
+    ...new Set(monthCells(month, sixWeeks).flatMap((date) => (date ? calendarYears(date.slice(0, 7)) : []))),
+  ].sort((a, b) => a - b);
 }
 
 export interface DayDescription {
@@ -105,6 +122,9 @@ export function describeDay(date: string, calendar: Calendar, today: string, eve
         : exclusionActive
           ? " · 不计入"
           : " · 休息日，不计入";
+  const exclusionNote = exclusion
+    ? ` · 个人排除${exclusion.reason ? `：${exclusion.reason}` : ""}${exclusionActive ? "" : `（${exclusionStatus}）`}`
+    : "";
   return {
     kind,
     personalExcluded,
@@ -119,12 +139,22 @@ export function describeDay(date: string, calendar: Calendar, today: string, eve
     participation,
     estimatedCount,
     label,
-    description: `${date} · ${weekNames[week]} · ${reason}${uncertain ? " · 假期信息未确认（按已知数据估算）" : ""}${rangeReason}${exclusion ? ` · 个人排除${exclusion.reason ? `：${exclusion.reason}` : ""}（${exclusionStatus}）` : ""}`,
+    description: `${date} · ${weekNames[week]} · ${reason}${uncertain ? " · 假期信息未确认（按已知数据估算）" : ""}${rangeReason}${exclusionNote}`,
   };
+}
+
+/** The picker and form show the same short summary, including uncertainty across bulletins. */
+export function daySummary(date: string, day: DayDescription): string {
+  const special = day.kind === "holiday" ? "放假" : day.kind === "makeup" ? "补班" : "";
+  const label = special ? `${day.holidayName ?? ""}${special}` : day.uncertain ? "" : day.label;
+  return [weekday(date), label, day.uncertain && "假期未确认"].filter(Boolean).join(" · ");
 }
 
 /** Background encodes day type; the status badge independently explains participation. */
 export function dayAppearance(date: string, day: DayDescription, month: string) {
+  const surfaces = { weekday: "#f1f5f9", weekend: "#fff0f1", holiday: "#fbe0e5", makeup: "#d8efe3" };
+  // Dimmed cells already indicate the outside interval. Keep explicit endpoint exceptions.
+  const participation = day.participation === "区间外" ? "" : day.participation;
   return {
     color: day.uncertain
       ? "#976400"
@@ -133,23 +163,12 @@ export function dayAppearance(date: string, day: DayDescription, month: string) 
         : day.kind === "makeup"
           ? "#167849"
           : "#334155",
-    background: day.personalExcluded
-      ? "#ede2fa"
-      : day.uncertain
-        ? "#fff1d6"
-        : day.kind === "holiday" || day.kind === "weekend"
-          ? "#fbe0e5"
-          : day.kind === "makeup"
-            ? "#d8efe3"
-            : "#f1f5f9",
-    statusColor: day.personalExcluded ? "#7040a0" : day.counted ? "#17633c" : "#64748b",
-    status: day.participation
-      ? day.estimatedCount && day.inRange && !day.personalExcluded
-        ? `≈ ${day.counted ? "计入" : "不计"}`
-        : day.participation
-      : day.uncertain
-        ? "假期未确认"
-        : "",
+    background: day.exclusionActive ? "#ede2fa" : day.uncertain ? "#fff1d6" : surfaces[day.kind],
+    statusColor: day.exclusionActive ? "#7040a0" : day.counted ? "#17633c" : "#64748b",
+    status:
+      day.estimatedCount && day.inRange
+        ? `≈ ${day.exclusionActive ? "个人排除" : day.counted ? "计入" : "不计"}`
+        : (participation ?? (day.uncertain ? "假期未确认" : "")),
     adjacent: !date.startsWith(month),
     opacity: day.inRange ? 1 : day.participation !== undefined ? 0.45 : !date.startsWith(month) ? 0.55 : 1,
   };
@@ -173,8 +192,7 @@ export function dayImage(
 ): string {
   const { color, background, status, statusColor, adjacent, opacity } = dayAppearance(date, day, month);
   const isToday = date === today;
-  const week = weekNames[new Date(`${date}T00:00:00Z`).getUTCDay()];
-  const caption = day.personalExcluded ? (day.exclusionActive ? "− 个人排除" : "排除 · 未生效") : status;
+  const week = weekday(date);
   // Reserve room for today's tag and the weekday; keep the full holiday name in the tooltip.
   const labelX = isToday ? 46 : 14;
   const label = `${adjacent ? `${Number(date.slice(5, 7))}月 ` : ""}${day.holidayName ?? ""}`;
@@ -192,25 +210,36 @@ export function dayImage(
   const rangePath = day.inRange
     ? `${day.rangeStart ? "M4 77 V13 Q4 4 13 4" : "M13 4"} H147${day.rangeEnd ? " Q156 4 156 13 V77" : ""}`
     : "";
-  // Dim out-of-range dates; today and target remain readable even when excluded from the interval.
+  // Keep the selection tick outside the dimmed layer, even when a selected day is not deducted.
+  const selection = day.personalExcluded
+    ? '<g transform="translate(9 64)"><title>已选排除日期</title><rect width="13" height="13" rx="3" fill="#7040a0"/><path d="M3 6.5 L5.5 9 L10 4" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></g>'
+    : "";
+  // Keep the number, type and flag aligned when the picker has no participation strip.
+  const offset = !status && day.participation === undefined ? 9 : 0;
+  const type = day.uncertain ? `? ${day.label}` : day.kind === "weekday" ? "" : day.label;
+  const badge = status
+    ? `<rect x="27" y="60" width="106" height="21" rx="5" fill="#ffffff" opacity="0.8"/>
+<text x="80" y="75" text-anchor="middle" fill="${statusColor}" font-size="12" font-weight="600">${status}</text>`
+    : "";
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90" viewBox="0 0 160 90">
 <g opacity="${opacity}" font-family="sans-serif">
 <rect x="3" y="3" width="154" height="84" rx="9" fill="${background}" stroke="#dbe2ea" stroke-width="1"/>
 ${rangePath ? `<path d="${rangePath}" fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round"/>` : ""}
 <text x="${labelX}" y="21" fill="#475569" font-size="10">${escapeSvg(visibleLabel)}</text>
 <text x="144" y="21" text-anchor="end" fill="#475569" font-size="11">${week}</text>
-<text x="14" y="53" fill="${color}" font-size="29" font-weight="600">${Number(date.slice(8))}</text>
-<text x="144" y="50" text-anchor="end" fill="${color}" font-size="14">${day.uncertain ? "? " : ""}${day.label}</text>
-<rect x="27" y="60" width="106" height="21" rx="5" fill="#ffffff" opacity="${caption ? 0.8 : 0}"/>
-<text x="80" y="75" text-anchor="middle" fill="${statusColor}" font-size="12" font-weight="600">${caption}</text>
+<text x="14" y="${53 + offset}" fill="${color}" font-size="29" font-weight="600">${Number(date.slice(8))}</text>
+<text x="144" y="${50 + offset}" text-anchor="end" fill="${color}" font-size="14">${type}</text>
+${badge}
 </g>
+${selection}
 ${isToday ? '<rect x="10" y="11" width="32" height="14" rx="3" fill="#d9f3e9"/><text x="26" y="21.5" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="600" fill="#176f55">今天</text>' : ""}
-${date === target ? '<g transform="translate(66 32)" stroke="#aa6b0d" stroke-width="1.8" stroke-linejoin="round"><title>目标日期</title><path d="M1 22 V1"/><path d="M2 2 H17 L13 8 L17 14 H2 Z" fill="#c78622"/></g>' : ""}
+${date === target ? `<g transform="translate(66 ${32 + offset})" stroke="#aa6b0d" stroke-width="1.8" stroke-linejoin="round"><title>目标日期</title><path d="M1 22 V1"/><path d="M2 2 H17 L13 8 L17 14 H2 Z" fill="#c78622"/></g>` : ""}
 </svg>`;
   const darkColors: Record<string, string> = {
     "#ede2fa": "#3d2c53",
     "#fff1d6": "#453b23",
-    "#fbe0e5": "#4a2931",
+    "#fff0f1": "#402c34",
+    "#fbe0e5": "#522d38",
     "#d8efe3": "#243e32",
     "#f1f5f9": "#29313c",
     "#976400": "#f1c36b",
