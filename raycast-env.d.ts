@@ -22,6 +22,15 @@ declare namespace Preferences {
   export type CreateCountdown = ExtensionPreferences & {}
   /** Preferences accessible in the `menu-bar` command */
   export type MenuBar = ExtensionPreferences & {}
+  /** Preferences accessible in the `glance` command */
+  export type Glance = ExtensionPreferences & {}
+}
+
+declare namespace Preferences {
+  namespace Widgets {
+    export type Upcoming = ExtensionPreferences & {}
+    export type Featured = ExtensionPreferences & {}
+  }
 }
 
 declare namespace Arguments {
@@ -31,5 +40,7 @@ declare namespace Arguments {
   export type CreateCountdown = {}
   /** Arguments passed to the `menu-bar` command */
   export type MenuBar = {}
+  /** Arguments passed to the `glance` command */
+  export type Glance = {}
 }
 

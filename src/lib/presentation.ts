@@ -1,8 +1,25 @@
 import { describeDay } from "./calendar";
 import type { Calendar } from "./holidays";
-import { countDays, formatDay, interval, parseDay, type ExcludedDate } from "./dates";
+import { countDays, formatDay, interval, parseDay, requiredYears, type CountOptions, type ExcludedDate } from "./dates";
 import type { CountdownEvent } from "./model";
 import type { CountdownRow } from "./snapshot";
+
+/** Preview a validated draft against the same holiday data that colors its calendar. */
+export function countdownPreview(today: string, event: CountOptions & { targetDate: string }, calendar: Calendar) {
+  if (event.targetDate < today) return { result: "已过期", deduction: "不扣减", years: [] };
+  const remaining = countDays(today, event.targetDate, event, calendar.days);
+  if (event.mode === "calendar") return { result: `${remaining} 自然日`, deduction: "不扣减", years: [] };
+  const years = requiredYears(today, event.targetDate, event);
+  const estimated = years.some((year) => !calendar.bulletins[year] || calendar.bulletins[year].state === "missing");
+  const baseline = event.excludedDates?.length
+    ? countDays(today, event.targetDate, { ...event, excludedDates: undefined }, calendar.days)
+    : remaining;
+  return {
+    years,
+    result: `${estimated ? "≈ " : ""}${remaining} 工作日`,
+    deduction: `${estimated ? "预计扣" : "实扣"} ${baseline - remaining} 天`,
+  };
+}
 
 /** Normal results need no extra status; only incomplete data and failures are surfaced. */
 export function calculationStatus(row: CountdownRow):
@@ -97,32 +114,37 @@ function exclusionRangesMarkdown(entries: (ExcludedDate & { day: ReturnType<type
     .join("\n");
 }
 
-/** Explain actual deductions, retaining inactive records instead of silently deleting them. */
-export function exclusionsMarkdown(
-  today: string,
-  event: CountdownEvent,
-  calendar: Calendar,
-  estimated = false,
-): string {
-  if (!event.excludedDates?.length) return "";
-  const entries = event.excludedDates.map((entry) => ({
-    ...entry,
-    day: describeDay(entry.date, calendar, today, event),
-  }));
+/** The headline owns the result. One line explains its inputs, followed by the selected dates. */
+export function detailMarkdown(today: string, row: CountdownRow, calendar: Calendar): string {
+  const { event, estimated } = row;
+  const status = calculationStatus(row);
+  const result =
+    row.error ??
+    (row.expired
+      ? "已过期"
+      : `剩余 ${estimated ? "≈ " : ""}${row.remaining} 个${event.mode === "workday" ? "工作日" : "自然日"}`);
+  const sections = [`## ${notesMarkdown(event.title)}`, `# ${result}`];
+  const entries = row.error
+    ? []
+    : (event.excludedDates ?? []).map((entry) => ({
+        ...entry,
+        day: describeDay(entry.date, calendar, today, event),
+      }));
   const active = entries.filter((entry) => entry.day.exclusionActive);
   const inactive = entries.filter((entry) => !entry.day.exclusionActive);
-  const sections: string[] = [];
-  if (active.length) {
-    const baseline = countDays(today, event.targetDate, { ...event, excludedDates: undefined }, calendar.days);
-    const remaining = countDays(today, event.targetDate, event, calendar.days);
-    sections.push(
-      `日历工作日 ${estimated ? "≈ " : ""}${baseline} 天 − 个人排除 ${active.length} 天 = ${estimated ? "≈ " : ""}${remaining} 天`,
-    );
-    sections.push(exclusionRangesMarkdown(active));
+  if (event.mode === "workday" && !row.expired && !row.error) {
+    const baseline = row.remaining + active.length;
+    const formula = active.length
+      ? ` · 日历工作日 ${estimated ? "≈ " : ""}${baseline} 天 − ${estimated ? "预计" : "个人"}排除 ${active.length} 天`
+      : "";
+    sections.push(`共 ${row.naturalDays} 个自然日${formula}`);
   }
+  if (status?.tone === "warning") sections.push(`> ⚠ ${status.message}`);
+  if (active.length) sections.push(exclusionRangesMarkdown(active));
   if (inactive.length) {
     sections.push("### 未生效的排除日期");
     sections.push(exclusionRangesMarkdown(inactive));
   }
-  return sections.join("\n\n") + "\n\n";
+  sections.push("---", notesMarkdown(event.notes));
+  return sections.join("\n\n");
 }

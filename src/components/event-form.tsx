@@ -1,11 +1,12 @@
 import { Action, ActionPanel, Form, Icon, popToRoot, useNavigation } from "@raycast/api";
 import { randomUUID } from "node:crypto";
-import { useState } from "react";
-import { interval, parseDay, todayInZone, type ExcludedDate } from "../lib/dates";
+import { useEffect, useMemo, useState } from "react";
+import { interval, todayInZone, type ExcludedDate } from "../lib/dates";
+import { emptyCalendar, loadCalendar } from "../lib/holidays";
 import { HolidayCalendar } from "./holiday-calendar";
 import { validateEvent, validateNotes, type CountdownEvent } from "../lib/model";
-import { exclusionSelectionSummary } from "../lib/presentation";
-import { repository, savedToast, showError, timeZone } from "../lib/runtime";
+import { countdownPreview, exclusionSelectionSummary } from "../lib/presentation";
+import { repository, savedToast, showError, store, timeZone } from "../lib/runtime";
 
 interface Values {
   title: string;
@@ -33,46 +34,64 @@ export function EventForm({ event, onSaved }: { event?: CountdownEvent; onSaved?
     includeTarget: event?.includeTarget ?? true,
   }));
 
-  function chooseDate() {
-    const today = todayInZone(timeZone());
-    let initialDate = draft.targetDate;
+  const today = todayInZone(timeZone());
+  const [calendar, setCalendar] = useState(emptyCalendar);
+  const [revision, setRevision] = useState(0);
+  const { targetDate, includeToday, includeTarget } = draft;
+  const mode = draft.mode === "workday" ? "workday" : "calendar";
+  const { invalidTarget, preview } = useMemo(() => {
+    const options = { targetDate, mode, includeToday, includeTarget, excludedDates } as const;
     try {
-      parseDay(initialDate);
-    } catch {
-      initialDate = today;
+      interval(today, targetDate, options);
+    } catch (error) {
+      return { invalidTarget: error instanceof Error ? error.message : "请先填写有效的目标日期" };
     }
+    return { preview: countdownPreview(today, options, calendar) };
+  }, [today, targetDate, mode, includeToday, includeTarget, excludedDates, calendar]);
+
+  // Never wait for the network while typing. An opened calendar may have refreshed the archive.
+  const years = preview?.years.join(",");
+  useEffect(() => {
+    if (!years) return;
+    let current = true;
+    void loadCalendar(years.split(",").map(Number), store, undefined, Date.now(), false, true).then((data) => {
+      if (current) setCalendar(data);
+    });
+    return () => {
+      current = false;
+    };
+  }, [years, revision]);
+
+  function chooseDate() {
     push(
       <HolidayCalendar
         today={today}
-        initialDate={initialDate}
+        initialCalendar={calendar}
+        initialDate={invalidTarget ? undefined : draft.targetDate}
         onSelect={(date) => {
           setDraft((previous) => ({ ...previous, targetDate: date }));
           setDateError(undefined);
+          setRevision((value) => value + 1);
         }}
       />,
     );
   }
 
   function chooseExclusions() {
-    const today = todayInZone(timeZone());
-    let targetDate = draft.targetDate;
-    try {
-      interval(today, targetDate, { ...draft, mode: draft.mode === "workday" ? "workday" : "calendar" });
-    } catch {
-      targetDate = today;
+    if (invalidTarget) {
+      setDateError(invalidTarget);
+      return;
     }
     push(
       <HolidayCalendar
         today={today}
-        initialDate={targetDate}
-        event={{
-          ...draft,
-          id,
-          targetDate,
-          mode: draft.mode === "workday" ? "workday" : "calendar",
-          excludedDates,
+        initialCalendar={calendar}
+        initialDate={draft.targetDate}
+        event={{ ...draft, id, mode, excludedDates }}
+        onApplyExclusions={(dates) => {
+          setExcludedDates(dates);
+          setRevision((value) => value + 1);
         }}
-        onApplyExclusions={setExcludedDates}
       />,
     );
   }
@@ -154,7 +173,7 @@ export function EventForm({ event, onSaved }: { event?: CountdownEvent; onSaved?
       <Form.TextField
         id="targetDate"
         title="目标日期"
-        placeholder="YYYY-MM-DD"
+        placeholder="YYYY-MM-DD 或 ⌘⇧D 选日期"
         value={draft.targetDate}
         error={dateError}
         onChange={(targetDate) => {
@@ -190,6 +209,16 @@ export function EventForm({ event, onSaved }: { event?: CountdownEvent; onSaved?
         onChange={(includeTarget) => setDraft((previous) => ({ ...previous, includeTarget }))}
       />
       <Form.Separator />
+      {preview && (
+        <Form.Description
+          title="计算预览"
+          text={
+            targetDate < today
+              ? preview.result
+              : `剩余 ${preview.result}${mode === "workday" && excludedDates.length ? ` · ${preview.deduction}` : ""}`
+          }
+        />
+      )}
       <Form.Description title="个人排除日期" text={exclusionSelectionSummary(excludedDates, draft.mode)} />
       <Form.TextArea
         id="notes"

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { calculationStatus, dateRangeLabel, notesMarkdown } from "../src/lib/presentation";
+import { calculationStatus, dateRangeLabel, detailMarkdown, notesMarkdown } from "../src/lib/presentation";
+import { emptyCalendar } from "../src/lib/holidays";
 import type { CountdownRow } from "../src/lib/snapshot";
 const row: CountdownRow = {
   event: {
@@ -34,6 +35,33 @@ test("range always includes both years and uses effective endpoints", () => {
     "2026-12-31 → 2027-01-04",
   );
   assert.equal(dateRangeLabel("2026-09-14", { ...row.event, targetDate: "2026-09-14" }), "无计入日期");
+});
+
+test("detail retains zero counts, warnings and notes without repeating the result", () => {
+  const calendar = emptyCalendar();
+  const sameDay = {
+    ...row,
+    event: { ...row.event, title: "<事项>", notes: "记录", targetDate: "2026-09-14" },
+    naturalDays: 0,
+    remaining: 0,
+  };
+  assert.equal(
+    detailMarkdown("2026-09-14", sameDay, calendar),
+    "## &lt;事项&gt;\n\n# 剩余 0 个工作日\n\n共 0 个自然日\n\n---\n\n记录",
+  );
+  assert.match(detailMarkdown("2026-09-14", { ...row, warning: "使用缓存" }, calendar), /⚠ 使用缓存/);
+  assert.equal(
+    detailMarkdown("2026-09-14", { ...row, expired: true }, calendar),
+    "## 测试\n\n# 已过期\n\n---\n\n*暂无备注*",
+  );
+  assert.equal(
+    detailMarkdown("2026-09-14", { ...row, error: "超限" }, calendar),
+    "## 测试\n\n# 超限\n\n---\n\n*暂无备注*",
+  );
+  assert.equal(
+    detailMarkdown("2026-09-14", { ...row, event: { ...row.event, mode: "calendar" }, remaining: 38 }, calendar),
+    "## 测试\n\n# 剩余 38 个自然日\n\n---\n\n*暂无备注*",
+  );
 });
 test("notes are rendered as literal multiline text, with a quiet empty state", () => {
   assert.equal(notesMarkdown(undefined), "*暂无备注*");

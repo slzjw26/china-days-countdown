@@ -7,29 +7,41 @@ import {
   Icon,
   Keyboard,
   launchCommand,
+  type LaunchProps,
   LaunchType,
   List,
   openExtensionPreferences,
+  useNavigation,
 } from "@raycast/api";
+import { useEffect, useRef } from "react";
+import { BackupActions } from "./components/backup";
 import { EventForm } from "./components/event-form";
 import { EventDetail } from "./components/event-detail";
-import { selectionOptions } from "./lib/selection";
+import { countdownText, countdownTone, eventKeywords } from "./lib/overview";
 import { useCountdowns } from "./hooks/use-countdowns";
-import { repository, savedToast, showError, store, timeZone } from "./lib/runtime";
+import { repository, savedToast, showError, timeZone } from "./lib/runtime";
 import type { CountdownRow } from "./lib/snapshot";
 
-export default function Command() {
+export default function Command({ launchContext }: LaunchProps<{ launchContext: { eventId?: string } }>) {
   const { snapshot, isLoading, error, reload } = useCountdowns();
-
-  const fixedId = selectionOptions(snapshot?.rows.map((row) => row.event) ?? [], snapshot?.pinnedId).find(
-    (option) => option.selected,
-  )?.id;
+  const fixedId = snapshot?.rows.find((row) => row.event.id === snapshot.pinnedId)?.event.id;
+  const { push } = useNavigation();
+  const initialId = useRef(launchContext?.eventId);
+  // The saved card might refer to an event deleted since the widget last ran.
+  // Consume its ID once, so returning from detail or refreshing never pushes another view.
+  useEffect(() => {
+    const eventId = initialId.current;
+    if (!snapshot || !eventId) return;
+    initialId.current = undefined;
+    if (snapshot.rows.some((row) => row.event.id === eventId))
+      push(<EventDetail eventId={eventId} onChanged={reload} />);
+  }, [snapshot, push, reload]);
 
   async function pin(id?: string) {
     if (id === fixedId) return;
     try {
       await repository.setPinned(id);
-      await savedToast(id ? "已固定菜单栏事件" : "菜单栏自动选择最近事件");
+      await savedToast(id ? "已固定首选事项" : "已恢复自动选择最近事项");
       await reload();
     } catch (error) {
       await showError("设置失败", error);
@@ -54,8 +66,8 @@ export default function Command() {
   }
   async function enableMenu() {
     try {
-      await store.setItem("settings:menu-enabled", "true");
-      await launchCommand({ name: "menu-bar", type: LaunchType.Background });
+      // Tinycast only activates a new status item for a user-initiated command.
+      await launchCommand({ name: "menu-bar", type: LaunchType.UserInitiated });
       await reload();
     } catch (error) {
       await showError("菜单栏启用失败，请运行倒计时菜单栏命令", error);
@@ -86,13 +98,18 @@ export default function Command() {
           shortcut={Keyboard.Shortcut.Common.New}
           target={<EventForm onSaved={reload} />}
         />
-        <ActionPanel.Section title={fixedId ? "菜单栏 · ● 固定事项" : "菜单栏 · ● 自动选择"}>
+        <ActionPanel.Section title={fixedId ? "首选事项 · 已固定" : "首选事项 · 自动选择"}>
           {row && row.event.id !== fixedId && (
-            <Action title="固定此事项到菜单栏" icon={Icon.Pin} onAction={() => pin(row.event.id)} />
+            <Action title="固定为首选事项" icon={Icon.Pin} onAction={() => pin(row.event.id)} />
           )}
           {fixedId && <Action title="自动选择最近事项" icon={Icon.ArrowClockwise} onAction={() => pin()} />}
-          <Action title="启用菜单栏" icon={Icon.AppWindowSidebarLeft} onAction={enableMenu} />
+          <Action
+            title={snapshot?.menuEnabled ? "重新显示菜单栏" : "启用菜单栏"}
+            icon={Icon.AppWindowSidebarLeft}
+            onAction={enableMenu}
+          />
         </ActionPanel.Section>
+        <BackupActions onImported={reload} />
         <ActionPanel.Section>
           <Action
             title="刷新节假日数据"
@@ -118,42 +135,39 @@ export default function Command() {
     );
   }
 
-  function item(row: CountdownRow) {
+  function item(row: CountdownRow, today: string) {
     const { event } = row;
-    const mode = event.mode === "workday" ? "工作日" : "自然日";
-    const count = row.error
-      ? "日期超限"
-      : row.expired
-        ? "已过期"
-        : `${row.estimated ? "≈ " : ""}${row.remaining} ${mode}`;
+    const count = countdownText(row, today);
+    const color = { expired: Color.SecondaryText, warning: Color.Orange, soon: Color.Blue, normal: undefined }[
+      countdownTone(row, today)
+    ];
     return (
       <List.Item
         key={event.id}
         id={event.id}
-        title={event.title}
+        title={{ value: event.title, tooltip: event.title }}
+        keywords={eventKeywords(event)}
         icon={Icon.Calendar}
         accessories={[
           { text: event.targetDate, tooltip: `目标日期：${event.targetDate}` },
-          ...(snapshot?.pinnedId === event.id ? [{ icon: Icon.Pin, tooltip: "菜单栏固定事件" }] : []),
+          ...(fixedId === event.id ? [{ icon: Icon.Pin, tooltip: "已固定为首选事项" }] : []),
           ...(row.warning || row.error
             ? [{ icon: { source: Icon.Warning, tintColor: Color.Orange }, tooltip: row.error ?? row.warning }]
             : []),
-          {
-            tag: {
-              value: count,
-              color: row.expired ? Color.SecondaryText : row.estimated || row.error ? Color.Orange : Color.Green,
-            },
-          },
+          color ? { tag: { value: count, color } } : { text: count },
         ]}
         actions={actions(row)}
       />
     );
   }
 
+  // Tinycast resolves actions on an empty screen from List, while Raycast supports EmptyView actions.
+  const emptyActions = actions();
   return (
     <List
+      actions={emptyActions}
       isLoading={isLoading}
-      searchBarPlaceholder="搜索倒数事件…"
+      searchBarPlaceholder="搜索事项、日期、星期或计算方式…"
       navigationTitle={`倒计时 · ${snapshot?.today ?? "加载中"}`}
     >
       {error && <List.Item title="读取失败" subtitle={error} icon={Icon.Warning} actions={actions()} />}
@@ -169,12 +183,14 @@ export default function Command() {
         title={isLoading ? "正在读取倒计时…" : "添加第一个倒数事件"}
         description={isLoading ? "正在加载本地数据和节假日" : "支持自然日与中国工作日，⌘N 创建事件"}
         icon={Icon.Calendar}
-        actions={actions()}
+        actions={emptyActions}
       />
       <List.Section title={`即将到来 · ${timeZone() === "system" ? "系统时区" : "中国时间"}`}>
-        {snapshot?.rows.filter((row) => !row.expired).map(item)}
+        {snapshot?.rows.filter((row) => !row.expired).map((row) => item(row, snapshot.today))}
       </List.Section>
-      <List.Section title="已过期">{snapshot?.rows.filter((row) => row.expired).map(item)}</List.Section>
+      <List.Section title="已过期">
+        {snapshot?.rows.filter((row) => row.expired).map((row) => item(row, snapshot.today))}
+      </List.Section>
     </List>
   );
 }

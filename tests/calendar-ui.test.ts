@@ -19,7 +19,7 @@ function descendants(value: unknown): Element[] {
 }
 
 /** Execute the actual calendar component with controlled host hooks and delayed downloads. */
-function harness(selectable = false, multiple = false, missing = false) {
+function harness(selectable = false, multiple = false, missing = false, mode: "workday" | "calendar" = "workday") {
   const filename = resolve("src/components/holiday-calendar.tsx");
   const localRequire = createRequire(filename);
   const initial = emptyCalendar();
@@ -33,7 +33,7 @@ function harness(selectable = false, multiple = false, missing = false) {
     id: "calendar-race",
     title: "刷新测试",
     targetDate: "2026-09-25",
-    mode: "workday" as const,
+    mode,
     includeToday: false,
     includeTarget: true,
   };
@@ -61,6 +61,12 @@ function harness(selectable = false, multiple = false, missing = false) {
     useRef(value: unknown) {
       const index = cursor++;
       return states[index] ?? (states[index] = { current: value });
+    },
+    useMemo(compute: () => unknown, dependencies: unknown[]) {
+      const index = cursor++;
+      const old = states[index] as { value: unknown; dependencies: unknown[] } | undefined;
+      if (!old || !same(old.dependencies, dependencies)) states[index] = { value: compute(), dependencies };
+      return (states[index] as { value: unknown }).value;
     },
     useCallback(callback: unknown, dependencies: unknown[]) {
       const index = cursor++;
@@ -143,9 +149,9 @@ function harness(selectable = false, multiple = false, missing = false) {
     effects = [];
     const tree = (exports.HolidayCalendar as (props: unknown) => Element)({
       today: "2026-09-14",
-      initialDate: event.targetDate,
+      initialDate: selectable ? undefined : event.targetDate,
       initialCalendar: initial,
-      event,
+      event: selectable ? undefined : event,
       onRefresh,
       onApplyExclusions: multiple
         ? (dates: ExcludedDate[]) => {
@@ -199,6 +205,41 @@ function harness(selectable = false, multiple = false, missing = false) {
 }
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("a blank picker starts on today without a target flag", async () => {
+  const app = harness(true);
+  const tree = app.render();
+  await settle();
+  assert.equal(tree.props.selectedItemId, "2026-09-14");
+  const day = app.content("2026-09-14");
+  assert.match(day.tooltip, /今天/);
+  assert.doesNotMatch(day.tooltip, /目标日期/);
+  assert.doesNotMatch(Buffer.from(day.value.source.split(",")[1], "base64").toString(), /目标日期/);
+});
+
+test("selection preview distinguishes checked dates from deductions before and after loading holidays", async () => {
+  const app = harness(false, true, true);
+  app.render();
+  await settle();
+  for (const date of ["2026-09-19", "2026-09-21", "2026-09-25"]) app.dayAction(date, "排除此日期");
+  assert.match(app.render().props.navigationTitle as string, /已选 3 天 · 预计扣 2 天 · 余 ≈ 7 工作日/);
+  app.finishRefresh();
+  await settle();
+  assert.match(app.render().props.navigationTitle as string, /已选 3 天 · 实扣 1 天 · 余 7 工作日/);
+  assert.match(app.content("2026-09-25").tooltip, /不重复扣减.*回车取消排除/);
+  assert.doesNotMatch(app.content("2026-09-21").tooltip, /个人排除（个人排除）/);
+  app.dayAction("2026-09-25", "取消排除");
+  assert.match(app.render().props.navigationTitle as string, /已选 2 天 · 实扣 1 天 · 余 7 工作日/);
+  assert.doesNotMatch(app.content("2026-09-25").tooltip, /回车取消排除/);
+});
+
+test("calendar mode keeps selections without deducting them", async () => {
+  const app = harness(false, true, false, "calendar");
+  app.render();
+  await settle();
+  app.dayAction("2026-09-21", "排除此日期");
+  assert.match(app.render().props.navigationTitle as string, /已选 1 天 · 不扣减 · 余 11 自然日/);
+});
 
 test("a calendar opened from an estimate adopts the completed bulletin without manual refresh", async () => {
   const app = harness(false, false, true);

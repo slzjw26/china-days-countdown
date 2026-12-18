@@ -1,7 +1,7 @@
 import { Action, ActionPanel, Color, Detail, Icon, Keyboard } from "@raycast/api";
 import { useCallback } from "react";
 import { useCountdowns } from "../hooks/use-countdowns";
-import { calculationStatus, dateRangeLabel, exclusionsMarkdown, notesMarkdown } from "../lib/presentation";
+import { dateRangeLabel, detailMarkdown } from "../lib/presentation";
 import { EventForm } from "./event-form";
 import { HolidayCalendar } from "./holiday-calendar";
 
@@ -23,18 +23,11 @@ export function EventDetail({ eventId, onChanged }: { eventId: string; onChanged
 
   const { event } = row;
   const range = row.error ? "无法计算" : dateRangeLabel(snapshot.today, event);
-  const title = event.title.replace(/[\\`*_{}[\]()#+.!>|-]/g, "\\$&");
-  const status = calculationStatus(row);
-  const result =
-    row.error ??
-    (row.expired
-      ? "已过期"
-      : `剩余 ${row.estimated ? "≈ " : ""}${row.remaining} 个${event.mode === "workday" ? "工作日" : "自然日"}`);
   return (
     <Detail
       isLoading={isLoading}
       navigationTitle={event.title}
-      markdown={`## ${title}\n\n# ${result}\n\n${event.mode === "workday" && !row.expired && !row.error ? `所选区间共 ${row.naturalDays} 个自然日\n\n` : ""}${status?.tone === "warning" ? `> ⚠ ${status.message}\n\n` : ""}${row.error ? "" : exclusionsMarkdown(snapshot.today, event, snapshot.calendar, row.estimated)}---\n\n${notesMarkdown(event.notes)}`}
+      markdown={detailMarkdown(snapshot.today, row, snapshot.calendar)}
       metadata={
         <Detail.Metadata>
           <Detail.Metadata.Label

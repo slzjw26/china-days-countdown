@@ -1,14 +1,15 @@
 import { Action, ActionPanel, environment, Form, Grid, Icon, Keyboard, useNavigation } from "@raycast/api";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { visibleCalendarYears, dayImage, describeDay, monthCells, shiftMonth } from "../lib/calendar";
-import { countDays, requiredYears, type ExcludedDate } from "../lib/dates";
+import { requiredYears, type ExcludedDate } from "../lib/dates";
 import { emptyCalendar, loadCalendar, type Calendar } from "../lib/holidays";
 import { validateExcludedDates, type CountdownEvent } from "../lib/model";
+import { countdownPreview } from "../lib/presentation";
 import { store } from "../lib/runtime";
 
 export interface HolidayCalendarProps {
   today: string;
-  initialDate: string;
+  initialDate?: string;
   initialCalendar?: Calendar;
   event?: CountdownEvent;
   onSelect?: (date: string) => void;
@@ -28,9 +29,16 @@ export function HolidayCalendar({
 }: HolidayCalendarProps) {
   const { pop } = useNavigation();
   const [excludedDates, setExcludedDates] = useState<ExcludedDate[]>(event?.excludedDates ?? []);
-  const displayEvent = onApplyExclusions && event ? { ...event, excludedDates } : event;
-  const [month, setMonth] = useState(initialDate.slice(0, 7));
-  const [selected, setSelected] = useState<string | null>(initialDate);
+  const editingExclusions = Boolean(onApplyExclusions);
+  const displayEvent = useMemo(
+    () => (editingExclusions && event ? { ...event, excludedDates } : event),
+    [editingExclusions, event, excludedDates],
+  );
+  // With no valid target, focus today without marking it as a confirmed choice.
+  const target = event?.targetDate ?? initialDate;
+  const focus = initialDate ?? target ?? today;
+  const [month, setMonth] = useState(focus.slice(0, 7));
+  const [selected, setSelected] = useState<string | null>(focus);
   const [calendar, setCalendar] = useState<Calendar>(initialCalendar ?? emptyCalendar());
   const calendarRef = useRef(calendar);
   const sequence = useRef(0);
@@ -103,19 +111,15 @@ export function HolidayCalendar({
   }
   const selectedDate = selected && monthCells(month).includes(selected) ? selected : undefined;
   const info = selectedDate ? describeDay(selectedDate, calendar, today, displayEvent) : undefined;
-  const estimated =
-    event?.mode === "workday" &&
-    requiredYears(today, event.targetDate, event).some(
-      (year) => !calendar.bulletins[year] || calendar.bulletins[year].state === "missing",
-    );
-  const remaining = event ? countDays(today, event.targetDate, displayEvent!, calendar.days) : undefined;
-  const summary = loading
-    ? "正在读取假期…"
-    : onApplyExclusions
-      ? `已选 ${excludedDates.length} 天 · ${event?.mode === "calendar" ? "自然日模式不生效" : "仅扣除区间内工作日"}`
-      : event
-        ? `${estimated ? "≈ " : ""}${remaining} ${event.mode === "workday" ? "工作日" : "自然日"}`
-        : "选日后回填 · 休息日也可选";
+  // Moving focus should not recount a multi-year interval.
+  const preview = useMemo(
+    () => displayEvent && countdownPreview(today, displayEvent, calendar),
+    [today, displayEvent, calendar],
+  );
+  const summary =
+    onApplyExclusions && preview
+      ? `已选 ${excludedDates.length} 天 · ${preview.deduction} · ${target && target < today ? "" : "余 "}${preview.result}`
+      : (preview?.result ?? (loading ? "正在读取假期…" : "选日后回填 · 休息日也可选"));
   const latest = `${Math.min(2199, Number(today.slice(0, 4)) + 20)}${today.slice(4)}`;
   const sourceYears = visibleCalendarYears(month);
 
@@ -285,13 +289,17 @@ export function HolidayCalendar({
           if (!date)
             return <Grid.Item key={`blank-${index}`} id={`blank-${index}`} content={Icon.Minus} actions={actions()} />;
           const day = describeDay(date, calendar, today, displayEvent);
-          const target = event?.targetDate ?? initialDate;
           return (
             <Grid.Item
               key={date}
               id={date}
               content={{
-                tooltip: [day.description, date === today ? "今天" : "", date === target ? "目标日期（小旗）" : ""]
+                tooltip: [
+                  day.description,
+                  date === today ? "今天" : "",
+                  date === target ? "目标日期（小旗）" : "",
+                  onApplyExclusions && day.personalExcluded ? "回车取消排除" : "",
+                ]
                   .filter(Boolean)
                   .join(" · "),
                 value: { source: dayImage(date, day, today, target, month, environment?.appearance === "dark") },

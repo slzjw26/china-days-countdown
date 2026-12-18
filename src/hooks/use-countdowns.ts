@@ -4,7 +4,7 @@ import { loadSnapshot, type Snapshot } from "../lib/snapshot";
 import { store, timeZone } from "../lib/runtime";
 
 /** Ignore older async results after reload/unmount; always release Raycast's loading state. */
-export function useCountdowns(menu = false) {
+export function useCountdowns(surface: "view" | "menu" | "widget" = "view") {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [isLoading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
@@ -15,11 +15,16 @@ export function useCountdowns(menu = false) {
       setLoading(true);
       setError(undefined);
       try {
+        // A host may still schedule a hidden menu. Stop before reading any events or downloading holidays.
+        if (surface === "menu" && (await store.getItem("settings:menu-enabled")) !== "true") {
+          if (ticket === sequence.current) setSnapshot(undefined);
+          return;
+        }
         const value = await loadSnapshot(store, timeZone(), force, undefined, undefined, (cached) => {
           if (ticket !== sequence.current) return;
           setSnapshot(cached);
-          // Keep menu background commands alive until refresh finishes, but make view commands usable now.
-          if (!menu && !force) setLoading(false);
+          // A first non-loading render can end a hidden widget or menu worker.
+          if (surface === "view" && !force) setLoading(false);
         });
         if (ticket === sequence.current) setSnapshot(value);
       } catch (error) {
@@ -28,12 +33,12 @@ export function useCountdowns(menu = false) {
         if (ticket === sequence.current) setLoading(false);
       }
     },
-    [menu],
+    [surface],
   );
   useEffect(() => {
     async function initialize() {
       try {
-        if (menu && environment.launchType === LaunchType.UserInitiated)
+        if (surface === "menu" && environment.launchType === LaunchType.UserInitiated)
           await store.setItem("settings:menu-enabled", "true");
         await reload();
       } catch (error) {
@@ -42,12 +47,12 @@ export function useCountdowns(menu = false) {
       }
     }
     void initialize();
-    // View commands stay fresh across midnight. Menu commands use Raycast's scheduler.
-    const timer = menu ? undefined : setInterval(() => void reload(), 60_000);
+    // Visible widgets and views may span midnight. The host schedules hidden runs.
+    const timer = surface === "menu" ? undefined : setInterval(() => void reload(), 60_000);
     return () => {
       sequence.current++;
       if (timer) clearInterval(timer);
     };
-  }, [menu, reload]);
+  }, [surface, reload]);
   return { snapshot, isLoading, error, reload };
 }
