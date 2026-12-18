@@ -73,7 +73,7 @@ test("calendar backgrounds distinguish rest and make-up days even without an eve
   calendar.bulletins[2026] = { state: "ready", papers: [], fetchedAt: 1 };
   const appearance = (date: string) => dayAppearance(date, describeDay(date, calendar, "2026-09-14"), "2026-09");
   assert.notEqual(appearance("2026-09-19").background, appearance("2026-09-21").background);
-  assert.equal(appearance("2026-09-19").background, appearance("2026-09-25").background);
+  assert.notEqual(appearance("2026-09-19").background, appearance("2026-09-25").background);
   assert.notEqual(appearance("2026-09-20").background, appearance("2026-09-21").background);
 });
 

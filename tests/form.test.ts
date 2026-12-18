@@ -27,6 +27,7 @@ function harness(nested: boolean, event?: CountdownEvent) {
     refreshed = false,
     cursor = 0;
   let pushed: Element | undefined;
+  let onPop: (() => void) | undefined;
   const states: unknown[] = [];
   const archiveRequests: number[][] = [];
   function memoize<T>(compute: () => T, dependencies: unknown[], dispose?: (value: T) => void) {
@@ -54,8 +55,9 @@ function harness(nested: boolean, event?: CountdownEvent) {
       pop: () => {
         if (nested) location = "list";
       },
-      push: (element: Element) => {
+      push: (element: Element, callback?: () => void) => {
         pushed = element;
+        onPop = callback;
       },
     }),
     popToRoot: async () => {
@@ -74,6 +76,7 @@ function harness(nested: boolean, event?: CountdownEvent) {
     }).outputText,
     {
       exports,
+      setTimeout: (callback: () => void) => setImmediate(callback),
       Error, // Match the application realm for errors thrown by imported validators.
       require: (name: string) => {
         if (name === "@raycast/api") return host;
@@ -90,6 +93,7 @@ function harness(nested: boolean, event?: CountdownEvent) {
         if (name === "./holiday-calendar") return { HolidayCalendar: "calendar" };
         if (name === "react")
           return {
+            useRef: (initial: unknown) => memoize(() => ({ current: initial }), []),
             useEffect: (effect: () => (() => void) | undefined, deps: unknown[]) =>
               memoize(effect, deps, (cleanup) => cleanup?.()),
             useMemo: memoize,
@@ -137,6 +141,20 @@ function harness(nested: boolean, event?: CountdownEvent) {
     repository,
     location: () => location,
     refreshed: () => refreshed,
+    returnToForm: () => {
+      let focused: string | undefined;
+      for (const field of fields()) {
+        const ref = field.props.ref as { current: unknown } | undefined;
+        if (ref)
+          ref.current = {
+            focus: () => {
+              focused = String(field.props.id);
+            },
+          };
+      }
+      onPop?.();
+      return () => focused;
+    },
     submit: async (values: unknown) => {
       const submit = elements(render().props.actions).find((e) => e.type === "submit")!;
       await (submit.props.onSubmit as (v: unknown) => Promise<void>)(values);
@@ -145,7 +163,11 @@ function harness(nested: boolean, event?: CountdownEvent) {
       const field = fields().find((e) => e.props.id === id)!;
       (field.props.onChange as (v: unknown) => void)(value);
     },
-    exclusionSummary: () => fields().find((e) => e.props.title === "个人排除日期")?.props.text as string,
+    boundaryOptions: () => {
+      const dropdown = fields().find((e) => e.props.id === "boundary");
+      return elements(dropdown?.props.children).map(({ props }) => ({ title: props.title, value: props.value }));
+    },
+    exclusionSummary: () => fields().find((e) => e.props.title === "个人排除")?.props.text as string,
     preview: () => fields().find((e) => e.props.title === "计算预览")?.props.text,
     value: (id: string) => fields().find((e) => e.props.id === id)?.props.value,
     error: (id: string) => fields().find((e) => e.props.id === id)?.props.error,
@@ -168,11 +190,65 @@ const values = {
   title: "导航测试",
   targetDate: "2026-09-25",
   mode: "calendar",
-  includeToday: false,
-  includeTarget: true,
+  boundary: "target",
 };
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("returning from either calendar restores keyboard focus to the date field without changing the draft", async () => {
+  const app = harness(false);
+  app.change("targetDate", values.targetDate);
+  for (const open of [app.openCalendar, app.openExclusions]) {
+    assert.ok(open());
+    const focus = app.returnToForm();
+    await settle();
+    assert.equal(focus(), "targetDate");
+    assert.equal(app.value("targetDate"), values.targetDate);
+  }
+});
+
+test("one boundary selector preserves both flags on edit and saves the submitted choice", async () => {
+  const fresh = harness(false);
+  const options = fresh.boundaryOptions();
+  assert.equal(options.length, 4);
+  assert.equal(options.find((option) => option.value === fresh.value("boundary"))?.title, "不含今天 · 含目标日");
+  for (const [title, includeToday, includeTarget, days] of [
+    ["不含今天 · 含目标日", false, true, 2],
+    ["含今天 · 含目标日", true, true, 3],
+    ["含今天 · 不含目标日", true, false, 2],
+    ["不含今天 · 不含目标日", false, false, 1],
+  ] as const) {
+    const option = options.find((item) => item.title === title);
+    assert.ok(option);
+    const event: CountdownEvent = {
+      id: "edit",
+      title: values.title,
+      mode: "calendar",
+      targetDate: "2026-09-16",
+      includeToday,
+      includeTarget,
+    };
+    const app = harness(true, event);
+    assert.equal(app.value("boundary"), option.value);
+    assert.match(String(app.preview()), new RegExp(`剩余 ${days} 自然日`));
+    const calendar = app.openExclusions()!;
+    assert.equal((calendar.props.event as CountdownEvent).includeToday, includeToday);
+    assert.equal((calendar.props.event as CountdownEvent).includeTarget, includeTarget);
+    // Submission can arrive before the host redraws the previously selected value.
+    app.change("boundary", includeToday ? "target" : "both");
+    await app.submit({ ...values, targetDate: event.targetDate, boundary: option.value });
+    assert.deepEqual((await app.repository.list()).events, [event]);
+  }
+});
+
+test("a missing or unknown boundary is rejected before saving an event", async () => {
+  const app = harness(false);
+  for (const boundary of [undefined, "unknown"]) {
+    await app.submit({ ...values, boundary });
+    assert.ok(app.error("boundary"));
+    assert.equal((await app.repository.list()).events.length, 0);
+  }
+});
 
 test("a valid local workday preview updates with exclusions, boundaries and mode but ignores notes", async () => {
   const app = harness(false);
@@ -195,39 +271,74 @@ test("a valid local workday preview updates with exclusions, boundaries and mode
   );
   app.preview();
   await settle();
-  assert.equal(app.preview(), "剩余 7 工作日 · 实扣 2 天");
-  assert.match(app.exclusionSummary(), /已选 3 天/);
+  assert.equal(app.preview(), "剩余 7 工作日 · 周五 · 中秋节放假");
+  assert.match(app.exclusionSummary(), /已选 3 天 · 实扣 2 天/);
   const requests = app.archiveRequests.length;
   app.change("title", "示例");
   app.change("notes", "备注");
-  assert.equal(app.preview(), "剩余 7 工作日 · 实扣 2 天");
+  assert.equal(app.preview(), "剩余 7 工作日 · 周五 · 中秋节放假");
   assert.equal(app.archiveRequests.length, requests);
-  app.change("includeToday", true);
-  assert.equal(app.preview(), "剩余 8 工作日 · 实扣 2 天");
+  app.change("boundary", "both");
+  assert.equal(app.preview(), "剩余 8 工作日 · 周五 · 中秋节放假");
   app.change("mode", "calendar");
-  assert.equal(app.preview(), "剩余 12 自然日");
-  app.change("includeTarget", false);
-  assert.equal(app.preview(), "剩余 11 自然日");
+  assert.equal(app.preview(), "剩余 12 自然日 · 周五 · 中秋节放假");
+  assert.match(app.exclusionSummary(), /已选 3 天 · 不扣减/);
+  app.change("boundary", "today");
+  assert.equal(app.preview(), "剩余 11 自然日 · 周五 · 中秋节放假");
   app.change("targetDate", "2026-09-13");
-  assert.equal(app.preview(), "已过期");
+  assert.equal(app.preview(), "已过期 · 周日 · 周末");
   app.change("targetDate", "2026-09-31");
   assert.equal(app.preview(), undefined);
 });
 
+test("the target day uses its own local bulletin even for natural days or an empty interval", async () => {
+  const app = harness(false);
+  await loadCalendar([2026], app.store, async () => ({
+    year: 2026,
+    papers: ["notice"],
+    days: [{ date: "2026-09-20", name: "国庆节", isOffDay: false }],
+  }));
+  app.change("mode", "calendar");
+  app.change("targetDate", "2026-09-20");
+  assert.equal(app.exclusionSummary(), undefined);
+  await settle();
+  assert.equal(app.preview(), "剩余 6 自然日 · 周日 · 国庆节补班");
+  app.change("targetDate", "2026-12-01");
+  app.preview();
+  await settle();
+  assert.equal(app.preview(), "剩余 78 自然日 · 周二 · 假期未确认");
+  assert.deepEqual(app.archiveRequests, [[2026], [2026, 2027]]);
+  const fresh = harness(false);
+  await loadCalendar([2026], fresh.store, async () => ({
+    year: 2026,
+    papers: ["notice"],
+    days: [{ date: "2026-09-25", name: "中秋节", isOffDay: true }],
+  }));
+  fresh.change("targetDate", "2026-09-14");
+  assert.equal(fresh.preview(), "剩余 0 工作日 · 周一 · 假期未确认");
+  await settle();
+  assert.equal(fresh.preview(), "剩余 0 工作日 · 周一 · 工作日");
+});
+
 test("editing an event estimates from missing local data and reflects a returned calendar selection", async () => {
   const app = harness(true, {
-    ...values,
+    title: values.title,
+    targetDate: values.targetDate,
+    includeToday: false,
+    includeTarget: true,
     id: "edited",
     mode: "workday",
     excludedDates: [{ date: "2026-09-21" }],
   });
-  assert.equal(app.preview(), "剩余 ≈ 8 工作日 · 预计扣 1 天");
+  assert.equal(app.preview(), "剩余 ≈ 8 工作日 · 周五 · 假期未确认");
+  assert.match(app.exclusionSummary(), /已选 1 天 · 预计扣 1 天/);
   await settle();
-  assert.equal(app.preview(), "剩余 ≈ 8 工作日 · 预计扣 1 天");
+  assert.equal(app.preview(), "剩余 ≈ 8 工作日 · 周五 · 假期未确认");
   assert.deepEqual(app.archiveRequests, [[2026]]);
   const calendar = app.openCalendar();
   (calendar.props.onSelect as (date: string) => void)("2026-09-14");
-  assert.equal(app.preview(), "剩余 0 工作日 · 实扣 0 天");
+  assert.equal(app.preview(), "剩余 0 工作日 · 周一 · 假期未确认");
+  assert.match(app.exclusionSummary(), /已选 1 天 · 实扣 0 天/);
 });
 
 test("an earlier archive read cannot replace the preview after selecting a different year", async () => {
@@ -252,15 +363,38 @@ test("an earlier archive read cannot replace the preview after selecting a diffe
     return read(key);
   };
   app.change("targetDate", "2026-09-25");
-  assert.equal(app.preview(), "剩余 ≈ 9 工作日");
+  assert.equal(app.preview(), "剩余 ≈ 9 工作日 · 周五 · 假期未确认");
   app.change("targetDate", "2027-01-01");
   app.preview();
   await settle();
   const newer = app.preview() as string;
-  assert.match(newer, /^剩余 \d+ 工作日$/);
+  assert.match(newer, /^剩余 \d+ 工作日 · 周五 · 元旦放假$/);
   unblock();
   await settle();
   assert.equal(app.preview(), newer);
+});
+
+test("leaving either calendar without confirming keeps the draft and adopts newly archived holidays", async () => {
+  for (const open of ["openCalendar", "openExclusions"] as const) {
+    const app = harness(false);
+    app.change("title", "出行");
+    app.change("targetDate", "2026-09-25");
+    const picker = app[open]()!;
+    await settle();
+    assert.equal(app.preview(), "剩余 ≈ 9 工作日 · 周五 · 假期未确认");
+    await loadCalendar([2026], app.store, async () => ({
+      year: 2026,
+      papers: ["notice"],
+      days: [{ date: "2026-09-25", name: "中秋节", isOffDay: true }],
+    }));
+    await (picker.props.onRefresh as (() => void) | undefined)?.();
+    app.returnToForm();
+    await settle();
+    assert.equal(app.preview(), "剩余 8 工作日 · 周五 · 中秋节放假");
+    assert.equal(app.value("title"), "出行");
+    assert.equal(app.value("targetDate"), "2026-09-25");
+    assert.equal((await app.repository.list()).events.length, 0);
+  }
 });
 
 test("confirming exclusions reads newly archived data even when the target year did not change", async () => {
@@ -268,7 +402,7 @@ test("confirming exclusions reads newly archived data even when the target year 
   app.change("targetDate", "2026-09-25");
   const picker = app.openExclusions()!;
   await settle();
-  assert.equal(app.preview(), "剩余 ≈ 9 工作日");
+  assert.equal(app.preview(), "剩余 ≈ 9 工作日 · 周五 · 假期未确认");
   await loadCalendar([2026], app.store, async () => ({
     year: 2026,
     papers: ["notice"],
@@ -277,7 +411,8 @@ test("confirming exclusions reads newly archived data even when the target year 
   (picker.props.onApplyExclusions as (dates: unknown[]) => void)([{ date: "2026-09-25" }]);
   app.preview();
   await settle();
-  assert.equal(app.preview(), "剩余 8 工作日 · 实扣 0 天");
+  assert.equal(app.preview(), "剩余 8 工作日 · 周五 · 中秋节放假");
+  assert.match(app.exclusionSummary(), /已选 1 天 · 实扣 0 天/);
 });
 test("standalone create saves once then leaves the root form", async () => {
   const app = harness(false);
@@ -296,14 +431,14 @@ test("calendar selection fills only the date and preserves other form values", (
   const app = harness(false);
   app.change("title", "准备向媳妇求婚");
   app.change("mode", "calendar");
-  app.change("includeToday", true);
+  app.change("boundary", "both");
   app.change("notes", "保留备注\n第二行");
   const calendar = app.openCalendar();
   (calendar.props.onSelect as (date: string) => void)("2026-10-01");
   assert.equal(app.value("targetDate"), "2026-10-01");
   assert.equal(app.value("title"), "准备向媳妇求婚");
   assert.equal(app.value("mode"), "calendar");
-  assert.equal(app.value("includeToday"), true);
+  assert.equal(app.value("boundary"), "both");
   assert.equal(app.value("notes"), "保留备注\n第二行");
 });
 test("opening and cancelling calendar leaves typed date and name untouched", () => {
@@ -352,6 +487,17 @@ test("excluded-date draft applies without losing fields, survives mode changes, 
   assert.equal(app.value("targetDate"), "2026-09-25");
   assert.equal(app.value("notes"), "保留备注");
   app.change("mode", "calendar");
+  app.change("boundary", "today");
+  const pickerOptions = app.openCalendar().props.pickerOptions as object;
+  assert.deepEqual(
+    { ...pickerOptions },
+    {
+      mode: "calendar",
+      includeToday: true,
+      includeTarget: false,
+      excludedDates: [{ date: "2026-09-21", reason: "请假" }],
+    },
+  );
   const reopened = app.openExclusions()!;
   assert.equal((reopened.props.event as { excludedDates: { date: string }[] }).excludedDates[0].date, "2026-09-21");
   // Leaving this second calendar without applying must retain the earlier draft.
@@ -368,11 +514,15 @@ test("form summary shows all four selected days as two complete ranges", () => {
   );
   assert.equal(
     app.exclusionSummary(),
-    "已选 4 天 · 仅扣除区间内工作日\n2026-09-28 → 2026-09-30 · 3 天\n2026-10-08 · 1 天\n⌘⇧X 管理日期与原因",
+    "已选 4 天 · 预计扣 4 天 · ⌘⇧X 管理\n2026-09-28 → 2026-09-30 · 3 天\n2026-10-08 · 1 天",
   );
   app.change("mode", "calendar");
-  assert.match(app.exclusionSummary(), /自然日模式不生效/);
+  assert.match(app.exclusionSummary(), /已选 4 天 · 不扣减/);
   assert.match(app.exclusionSummary(), /2026-10-08 · 1 天/);
+  app.change("targetDate", "2026-10-");
+  app.change("mode", "workday");
+  assert.match(app.exclusionSummary(), /已选 4 天/);
+  assert.doesNotMatch(app.exclusionSummary(), /实扣|预计扣/);
 });
 
 test("form truncates by ranges rather than days and separates different reasons", () => {
@@ -389,6 +539,6 @@ test("form truncates by ranges rather than days and separates different reasons"
   ]);
   assert.equal(
     app.exclusionSummary(),
-    "已选 6 天 · 仅扣除区间内工作日\n2026-09-28 · 1 天\n2026-09-29 → 2026-09-30 · 2 天\n2026-10-08 · 1 天\n另有 2 段\n⌘⇧X 管理日期与原因",
+    "已选 6 天 · 预计扣 5 天 · ⌘⇧X 管理\n2026-09-28 · 1 天\n2026-09-29 → 2026-09-30 · 2 天\n2026-10-08 · 1 天\n另有 2 段",
   );
 });

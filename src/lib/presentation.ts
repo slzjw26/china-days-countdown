@@ -1,8 +1,19 @@
-import { describeDay } from "./calendar";
+import { describeDay, weekday } from "./calendar";
 import type { Calendar } from "./holidays";
 import { countDays, formatDay, interval, parseDay, requiredYears, type CountOptions, type ExcludedDate } from "./dates";
 import type { CountdownEvent } from "./model";
 import type { CountdownRow } from "./snapshot";
+import { tinycastGraphic, tinycastSection } from "./tinycast-detail";
+
+// Tinycast injects its own support directory. Unknown hosts retain the plain Markdown layout.
+export function isTinycast(host?: { supportPath?: string }) {
+  return !!host?.supportPath?.includes("/com.abueammar.tinycast/extension-support/");
+}
+
+export function supportsDetailCards(host: { supportPath?: string } | undefined, row: CountdownRow) {
+  const raycast = host?.supportPath?.includes("/com.raycast.macos/extensions/");
+  return (isTinycast(host) || !!raycast) && !row.error && !row.expired;
+}
 
 /** Preview a validated draft against the same holiday data that colors its calendar. */
 export function countdownPreview(today: string, event: CountOptions & { targetDate: string }, calendar: Calendar) {
@@ -93,37 +104,66 @@ function exclusionRangeLabel(range: { first: string; last: string; count: number
 }
 
 /** A form summarizes selected dates, without claiming that all of them will be deducted. */
-export function exclusionSelectionSummary(entries: ExcludedDate[], mode: string): string {
-  if (!entries.length) return "⌘⇧X 从日历多选请假等日期，也可在 Actions 中打开";
+export function exclusionSelectionSummary(entries: ExcludedDate[], deduction?: string): string {
+  if (!entries.length) return "⌘⇧X 选择排除日期";
   const ranges = groupExclusionRanges(entries);
   return [
-    `已选 ${entries.length} 天 · ${mode === "calendar" ? "自然日模式不生效" : "仅扣除区间内工作日"}`,
+    [`已选 ${entries.length} 天`, deduction, "⌘⇧X 管理"].filter(Boolean).join(" · "),
     ...ranges.slice(0, 3).map(exclusionRangeLabel),
     ...(ranges.length > 3 ? [`另有 ${ranges.length - 3} 段`] : []),
-    "⌘⇧X 管理日期与原因",
   ].join("\n");
 }
 
-function exclusionRangesMarkdown(entries: (ExcludedDate & { day: ReturnType<typeof describeDay> })[]): string {
-  return groupExclusionRanges(
+function exclusionSection(
+  entries: (ExcludedDate & { day: ReturnType<typeof describeDay> })[],
+  cards: boolean,
+  dark: boolean,
+  estimated: boolean,
+): string {
+  const ranges = groupExclusionRanges(
     entries.map((entry) => ({ ...entry, active: entry.day.exclusionActive, status: entry.day.exclusionStatus })),
-  )
-    .map((range) => {
-      return `- **${exclusionRangeLabel(range)}** · ${notesMarkdown(range.reason)}${range.active ? "" : ` · ${range.status}`}`;
-    })
-    .join("\n");
+  );
+  const active = ranges[0].active;
+  const parts: string[] = [];
+  if (cards) {
+    const panel = tinycastSection(
+      active ? { kind: "active", count: entries.length, estimated } : { kind: "inactive", count: entries.length },
+      ranges.map((range) => {
+        const label = range.count === 1 ? `${range.first} ${weekday(range.first)}` : exclusionRangeLabel(range);
+        return `${label} · ${range.reason}${active ? "" : ` · ${range.status}`}`;
+      }),
+      dark,
+    );
+    if (panel.inline) return panel.markdown;
+    parts.push(panel.markdown);
+  } else if (!active) {
+    parts.push("### 未生效的排除日期");
+  }
+  const prefix = cards && ranges.length === 1 ? "" : "- ";
+  const list = ranges.map((range) => {
+    const status = range.active ? "" : ` · ${range.status}`;
+    return `${prefix}**${exclusionRangeLabel(range)}** · ${notesMarkdown(range.reason)}${status}`;
+  });
+  return [...parts, list.join("\n")].join("\n\n");
 }
 
 /** The headline owns the result. One line explains its inputs, followed by the selected dates. */
-export function detailMarkdown(today: string, row: CountdownRow, calendar: Calendar): string {
+export function detailMarkdown(
+  today: string,
+  row: CountdownRow,
+  calendar: Calendar,
+  host?: { supportPath?: string; appearance?: string; textOnly?: boolean },
+): string {
   const { event, estimated } = row;
+  const cards = supportsDetailCards(host, row) && !host?.textOnly;
+  const dark = host?.appearance === "dark";
   const status = calculationStatus(row);
   const result =
     row.error ??
     (row.expired
       ? "已过期"
       : `剩余 ${estimated ? "≈ " : ""}${row.remaining} 个${event.mode === "workday" ? "工作日" : "自然日"}`);
-  const sections = [`## ${notesMarkdown(event.title)}`, `# ${result}`];
+  const sections: string[] = [];
   const entries = row.error
     ? []
     : (event.excludedDates ?? []).map((entry) => ({
@@ -132,7 +172,15 @@ export function detailMarkdown(today: string, row: CountdownRow, calendar: Calen
       }));
   const active = entries.filter((entry) => entry.day.exclusionActive);
   const inactive = entries.filter((entry) => !entry.day.exclusionActive);
-  if (event.mode === "workday" && !row.expired && !row.error) {
+  if (cards) {
+    const range = dateRangeLabel(today, event);
+    const header = tinycastGraphic(today, row, active.length, dark);
+    if (!header.hasTitle) sections.push(`# ${notesMarkdown(event.title)}`);
+    sections.push(`![${result} · ${range}](${header.src})`);
+  } else {
+    sections.push(`## ${notesMarkdown(event.title)}`, `# ${result}`);
+  }
+  if (!cards && event.mode === "workday" && !row.expired && !row.error) {
     const baseline = row.remaining + active.length;
     const formula = active.length
       ? ` · 日历工作日 ${estimated ? "≈ " : ""}${baseline} 天 − ${estimated ? "预计" : "个人"}排除 ${active.length} 天`
@@ -140,11 +188,19 @@ export function detailMarkdown(today: string, row: CountdownRow, calendar: Calen
     sections.push(`共 ${row.naturalDays} 个自然日${formula}`);
   }
   if (status?.tone === "warning") sections.push(`> ⚠ ${status.message}`);
-  if (active.length) sections.push(exclusionRangesMarkdown(active));
-  if (inactive.length) {
-    sections.push("### 未生效的排除日期");
-    sections.push(exclusionRangesMarkdown(inactive));
+  for (const entries of [active, inactive]) {
+    if (entries.length) sections.push(exclusionSection(entries, cards, dark, estimated));
   }
-  sections.push("---", notesMarkdown(event.notes));
+  if (cards) {
+    const lines = event.notes?.trim() ? event.notes.split(/\r\n?|\n/) : [];
+    const panel = tinycastSection({ kind: "notes" }, lines, dark);
+    sections.push(panel.markdown);
+    if (panel.inline) return sections.join("\n\n");
+  } else {
+    sections.push("---");
+  }
+  // Tinycast joins single line breaks inside a paragraph and ignores Markdown hard breaks.
+  const notes = notesMarkdown(event.notes);
+  sections.push(isTinycast(host) ? notes.replaceAll("  \n", "\n\n") : notes);
   return sections.join("\n\n");
 }

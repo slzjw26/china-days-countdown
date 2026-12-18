@@ -1,20 +1,60 @@
-import { Action, ActionPanel, environment, Form, Grid, Icon, Keyboard, useNavigation } from "@raycast/api";
+import {
+  Action,
+  ActionPanel,
+  clearSearchBar,
+  environment,
+  Form,
+  Grid,
+  Icon,
+  Keyboard,
+  useNavigation,
+} from "@raycast/api";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { visibleCalendarYears, dayImage, describeDay, monthCells, shiftMonth } from "../lib/calendar";
-import { requiredYears, type ExcludedDate } from "../lib/dates";
+import {
+  visibleCalendarYears,
+  dayImage,
+  daySummary,
+  describeDay,
+  monthCells,
+  monthFocus,
+  shiftMonth,
+} from "../lib/calendar";
+import { parseDay, requiredYears, type CountOptions, type ExcludedDate } from "../lib/dates";
 import { emptyCalendar, loadCalendar, type Calendar } from "../lib/holidays";
 import { validateExcludedDates, type CountdownEvent } from "../lib/model";
-import { countdownPreview } from "../lib/presentation";
-import { store } from "../lib/runtime";
+import { countdownPreview, isTinycast } from "../lib/presentation";
+import { showError, store } from "../lib/runtime";
+
+const monthNumbers = Array.from({ length: 12 }, (_, i) => String(i + 1).padStart(2, "0"));
+const navigationHint = "⌘← / ⌘→ 切月 · ⌘T 今天";
 
 export interface HolidayCalendarProps {
   today: string;
   initialDate?: string;
   initialCalendar?: Calendar;
   event?: CountdownEvent;
+  pickerOptions?: CountOptions;
   onSelect?: (date: string) => void;
-  onRefresh?: () => Promise<void>;
+  onRefresh?: () => void | Promise<void>;
   onApplyExclusions?: (dates: ExcludedDate[]) => void;
+}
+
+/** Prefer the newest applicable bulletin, including next year's overrides for December. */
+function mergeCalendar(previous: Calendar, fetched: Calendar): Calendar {
+  const next = {
+    days: new Map(previous.days),
+    details: new Map(previous.details),
+    bulletins: { ...previous.bulletins, ...fetched.bulletins },
+    missingYears: [...previous.missingYears.filter((year) => !fetched.bulletins[year]), ...fetched.missingYears],
+    staleYears: [...previous.staleYears.filter((year) => !fetched.bulletins[year]), ...fetched.staleYears],
+  };
+  for (const [date, detail] of fetched.details) {
+    if ((next.details.get(date)?.bulletinYear ?? 0) <= detail.bulletinYear) {
+      next.details.set(date, detail);
+      next.days.set(date, detail.isOffDay);
+    }
+  }
+  return next;
 }
 
 /** One month grid serves selection and read-only inspection; editing never mutates storage here. */
@@ -23,6 +63,7 @@ export function HolidayCalendar({
   initialDate,
   initialCalendar,
   event,
+  pickerOptions,
   onSelect,
   onRefresh,
   onApplyExclusions,
@@ -39,6 +80,16 @@ export function HolidayCalendar({
   const focus = initialDate ?? target ?? today;
   const [month, setMonth] = useState(focus.slice(0, 7));
   const [selected, setSelected] = useState<string | null>(focus);
+  const [query, setQuery] = useState("");
+  const tinycast = isTinycast(environment);
+  const cells = useMemo(() => monthCells(month, tinycast), [month, tinycast]);
+  const sourceYears = useMemo(() => visibleCalendarYears(month, tinycast), [month, tinycast]);
+  const [gridKey, setGridKey] = useState(0);
+  const pendingDate = useRef<string | undefined>(undefined);
+  const latest = `${Number(today.slice(0, 4)) + 20}${today.slice(4)}`;
+  const editingDraft = Boolean(onSelect || onApplyExclusions);
+  // The following month may still show selectable dates from the end of the allowed range.
+  const previewWorkdays = pickerOptions?.mode === "workday" && cells.some((day) => day && day <= latest);
   const [calendar, setCalendar] = useState<Calendar>(initialCalendar ?? emptyCalendar());
   const calendarRef = useRef(calendar);
   const sequence = useRef(0);
@@ -55,7 +106,7 @@ export function HolidayCalendar({
           const previous = calendarRef.current;
           const needed = [
             ...new Set([
-              ...visibleCalendarYears(month),
+              ...sourceYears,
               ...(event?.mode === "workday" ? requiredYears(today, event.targetDate, event) : []),
             ]),
           ];
@@ -64,29 +115,22 @@ export function HolidayCalendar({
             (year) => !previous.bulletins[year] || previous.bulletins[year].state === "missing",
           );
           const fetched = await loadCalendar(force ? needed : missing, store, undefined, Date.now(), force);
-          const next = force
-            ? fetched
-            : {
-                days: new Map(previous.days),
-                details: new Map(previous.details),
-                bulletins: { ...previous.bulletins, ...fetched.bulletins },
-                missingYears: [
-                  ...previous.missingYears.filter((year) => !fetched.bulletins[year]),
-                  ...fetched.missingYears,
-                ],
-                staleYears: [...previous.staleYears.filter((year) => !fetched.bulletins[year]), ...fetched.staleYears],
-              };
-          if (!force)
-            for (const [date, detail] of fetched.details) {
-              if ((next.details.get(date)?.bulletinYear ?? 0) <= detail.bulletinYear) {
-                next.details.set(date, detail);
-                next.days.set(date, detail.isOffDay);
-              }
+          let next = force ? fetched : mergeCalendar(previous, fetched);
+          // A date jump may skip many years. Only read their archives, never download them on focus.
+          if (previewWorkdays) {
+            const extra: number[] = [];
+            for (let year = Number(today.slice(0, 4)); year < Number(month.slice(0, 4)); year++) {
+              if (!next.bulletins[year] && !needed.includes(year)) extra.push(year);
             }
+            if (extra.length)
+              next = mergeCalendar(next, await loadCalendar(extra, store, undefined, Date.now(), false, true));
+          }
           // Serialize data changes across month navigation so a forced refresh is never discarded.
           calendarRef.current = next;
           setCalendar(next);
-          if (force) await onRefresh?.();
+          // Esc cancels the draft selection, but a downloaded bulletin is already in the local archive.
+          const archiveUpdated = Object.values(fetched.bulletins).some((entry) => entry.state !== "missing");
+          if (force || (editingDraft && archiveUpdated)) await onRefresh?.();
         } catch (error) {
           if (ticket === sequence.current) setError(error instanceof Error ? error.message : "日历读取失败");
         } finally {
@@ -96,7 +140,7 @@ export function HolidayCalendar({
       queue.current = pending;
       await pending;
     },
-    [month, event, today, onRefresh],
+    [month, sourceYears, event, today, onRefresh, previewWorkdays, editingDraft],
   );
   useEffect(() => {
     void refresh();
@@ -105,23 +149,89 @@ export function HolidayCalendar({
     };
   }, [refresh]);
 
-  function changeMonth(value: string) {
-    setMonth(value);
-    setSelected(`${value}-01`);
+  function jump(date: string) {
+    setQuery("");
+    setMonth(date.slice(0, 7));
+    setSelected(date);
+    // Tinycast reads selectedItemId only once per native grid. Keep drafts in the parent.
+    if (tinycast) setGridKey((key) => key + 1);
   }
-  const selectedDate = selected && monthCells(month).includes(selected) ? selected : undefined;
+  function changeMonth(next: string) {
+    jump(monthFocus(next, selected));
+  }
+  function selectMonthOrYear(value: string) {
+    changeMonth(value.length === 4 ? value + month.slice(4) : `${month.slice(0, 4)}-${value}`);
+  }
+  function searchDate(text: string) {
+    // Clearing Tinycast's native query resets its grid to the first cell. Jump after that reset.
+    if (!text && pendingDate.current) {
+      jump(pendingDate.current);
+      pendingDate.current = undefined;
+      return;
+    }
+    pendingDate.current = undefined;
+    const date = text.trim();
+    try {
+      parseDay(date);
+    } catch {
+      setQuery(text);
+      return;
+    }
+    if (!tinycast) return jump(date);
+    pendingDate.current = date;
+    setQuery(text);
+    clearQuery();
+  }
+  function clearQuery() {
+    if (!tinycast) return setQuery("");
+    void clearSearchBar({ forceScrollToTop: false }).catch((error) => {
+      pendingDate.current = undefined;
+      void showError("无法清空日期输入", error);
+    });
+  }
+  const selectedDate = selected && cells.includes(selected) ? selected : undefined;
   const info = selectedDate ? describeDay(selectedDate, calendar, today, displayEvent) : undefined;
-  // Moving focus should not recount a multi-year interval.
-  const preview = useMemo(
-    () => displayEvent && countdownPreview(today, displayEvent, calendar),
-    [today, displayEvent, calendar],
-  );
+  // Only a target picker changes the end of the calculation when focus moves.
+  const candidate = onSelect && selectedDate && selectedDate <= latest ? selectedDate : undefined;
+  const preview = useMemo(() => {
+    if (displayEvent) return countdownPreview(today, displayEvent, calendar);
+    if (candidate && pickerOptions)
+      return countdownPreview(today, { ...pickerOptions, targetDate: candidate }, calendar);
+  }, [today, displayEvent, calendar, candidate, pickerOptions]);
   const summary =
     onApplyExclusions && preview
       ? `已选 ${excludedDates.length} 天 · ${preview.deduction} · ${target && target < today ? "" : "余 "}${preview.result}`
       : (preview?.result ?? (loading ? "正在读取假期…" : "选日后回填 · 休息日也可选"));
-  const latest = `${Math.min(2199, Number(today.slice(0, 4)) + 20)}${today.slice(4)}`;
-  const sourceYears = visibleCalendarYears(month);
+  // Tinycast omits the section and navigation titles. Fit the shortcuts and preview in one line.
+  function calendarHint() {
+    const hint = tinycast ? "⌘←/→ 切月  ⌘T 今天" : "";
+    if (onApplyExclusions && preview) {
+      if (!tinycast) return `${summary} · ⌘↵ 确认`;
+      const deduction = preview.deduction.replaceAll(" ", "");
+      const remaining = target && target < today ? preview.result : `余${preview.result.replaceAll(" ", "")}`;
+      return `${hint}  ⌘↵ 确认 · 已选${excludedDates.length}天 ${deduction} ${remaining}`;
+    }
+    if (!selectedDate || !info) return `${hint} 输入 YYYY-MM-DD 定位日期`.trim();
+    const day = daySummary(selectedDate, info);
+    const dateLabel = tinycast
+      ? `${selectedDate.slice(5).replace("-", "/")} ${day.replaceAll(" · ", " ")}`
+      : `${Number(selectedDate.slice(5, 7))} 月 ${Number(selectedDate.slice(8))} 日 ${day}`;
+    let result = info.participation;
+    if (onSelect && selectedDate > latest) result = "目标日期超过 20 年";
+    if (candidate && preview) {
+      result = preview.result;
+      if (candidate >= today) result = tinycast ? `余${result.replaceAll(" ", "")}` : `剩余 ${result}`;
+    }
+    return [hint, dateLabel, result].filter(Boolean).join(" · ");
+  }
+  const year = month.slice(0, 4);
+  const years = useMemo(
+    () =>
+      Array.from({ length: 300 }, (_, i) => String(1900 + i)).map((value) => (
+        <Grid.Dropdown.Item key={value} value={value} title={`${value} 年`} />
+      )),
+    [],
+  );
 
   function toggleExclusion(date: string) {
     setExcludedDates((previous) =>
@@ -133,6 +243,18 @@ export function HolidayCalendar({
 
   function actions(date?: string, explanation = "") {
     const entry = excludedDates.find((entry) => entry.date === date);
+    if (query) {
+      return (
+        <ActionPanel>
+          <Action
+            title="请输入有效的 YYYY-MM-DD"
+            icon={Icon.Warning}
+            onAction={() => showError("无法定位日期", new Error("请输入 1900–2199 年的有效日期，如 2027-01-07"))}
+          />
+          <Action title="清空日期输入" onAction={clearQuery} />
+        </ActionPanel>
+      );
+    }
     return (
       <ActionPanel>
         {date && onApplyExclusions && (
@@ -179,10 +301,7 @@ export function HolidayCalendar({
               <Action
                 key={entry.date}
                 title={`${entry.date} · ${entry.reason || "个人安排"}`}
-                onAction={() => {
-                  setMonth(entry.date.slice(0, 7));
-                  setSelected(entry.date);
-                }}
+                onAction={() => jump(entry.date)}
               />
             ))}
           </ActionPanel.Submenu>
@@ -195,6 +314,13 @@ export function HolidayCalendar({
               onSelect(date);
               pop();
             }}
+          />
+        )}
+        {date && onSelect && date > latest && (
+          <Action
+            title="目标日期超过 20 年"
+            icon={Icon.Warning}
+            onAction={() => showError("无法选择此日期", new Error(`最晚可选 ${latest}`))}
           />
         )}
         {date && <Action.CopyToClipboard title="复制日期说明" content={explanation} />}
@@ -215,16 +341,12 @@ export function HolidayCalendar({
             title="回到今天"
             icon={Icon.Calendar}
             shortcut={{ modifiers: ["cmd"], key: "t" }}
-            onAction={() => {
-              setMonth(today.slice(0, 7));
-              setSelected(today);
-            }}
+            onAction={() => jump(today)}
           />
           <ActionPanel.Submenu title="选择月份" icon={Icon.Calendar}>
-            {Array.from({ length: 12 }, (_, i) => {
-              const value = `${month.slice(0, 4)}-${String(i + 1).padStart(2, "0")}`;
-              return <Action key={value} title={`${i + 1} 月`} onAction={() => changeMonth(value)} />;
-            })}
+            {monthNumbers.map((value, i) => (
+              <Action key={value} title={`${i + 1} 月`} onAction={() => selectMonthOrYear(value)} />
+            ))}
           </ActionPanel.Submenu>
         </ActionPanel.Section>
         <ActionPanel.Section title="日历数据">
@@ -261,31 +383,45 @@ export function HolidayCalendar({
 
   return (
     <Grid
+      key={gridKey}
       columns={7}
       aspectRatio="16/9"
       filtering={false}
       isLoading={loading}
       selectedItemId={selected ?? undefined}
       onSelectionChange={setSelected}
+      searchText={query}
+      onSearchTextChange={searchDate}
       navigationTitle={`${onApplyExclusions ? "个人排除日期" : onSelect ? "选择目标日期" : "假期日历"} · ${summary}`}
-      searchBarPlaceholder={
-        onApplyExclusions ? "回车选 / 取消 · ⌘↩ 确认 · Esc 取消全部修改" : "⌘← / ⌘→ 切月 · ⌘T 今天 · ⌘K 更多"
-      }
+      searchBarPlaceholder={error ?? calendarHint()}
       searchBarAccessory={
         <Grid.Dropdown
-          tooltip="选择年份"
-          value={month.slice(0, 4)}
-          onChange={(year) => changeMonth(`${year}${month.slice(4)}`)}
+          tooltip="选择年月"
+          placeholder="搜索月份或年份"
+          value={month.slice(5)}
+          onChange={selectMonthOrYear}
         >
-          {Array.from({ length: 300 }, (_, i) => String(1900 + i)).map((year) => (
-            <Grid.Dropdown.Item key={year} value={year} title={`${year} 年`} />
-          ))}
+          <Grid.Dropdown.Section title="切换月份">
+            {/* Keep month IDs stable. When all options disappear Raycast selects January. */}
+            {monthNumbers.map((value, i) => (
+              <Grid.Dropdown.Item
+                key={value}
+                value={value}
+                title={`${year} 年 ${i + 1} 月`}
+                keywords={[`${year}-${value}`]}
+              />
+            ))}
+          </Grid.Dropdown.Section>
+          <Grid.Dropdown.Section title="切换年份">{years}</Grid.Dropdown.Section>
         </Grid.Dropdown>
       }
       actions={actions()}
     >
-      <Grid.Section title={`${month} · ${summary}`} subtitle={error ?? info?.description ?? "请选择日期"}>
-        {monthCells(month).map((date, index) => {
+      <Grid.Section
+        title={query ? "输入 YYYY-MM-DD 定位日期" : navigationHint}
+        subtitle={error ?? info?.description ?? "请选择日期"}
+      >
+        {cells.map((date, index) => {
           if (!date)
             return <Grid.Item key={`blank-${index}`} id={`blank-${index}`} content={Icon.Minus} actions={actions()} />;
           const day = describeDay(date, calendar, today, displayEvent);
